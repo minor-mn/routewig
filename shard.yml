@@ -1,0 +1,12 @@
+name: routewig
+version: 0.0.1
+
+authors:
+  - lightningdaisy
+
+description: |
+  A lightweight, zero-dependency OpenAPI-driven Web API router and controller framework for Crystal.
+
+crystal: ">= 1.10.0"
+
+license: MIT
