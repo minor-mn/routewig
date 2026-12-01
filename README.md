@@ -15,7 +15,7 @@ Add this to your application's `shard.yml`:
 ```yaml
 dependencies:
   routewig:
-    github: yourname/routewig
+    github: minor-mn/routewig
 ```
 
 ## Quick Start (Single-Class Style)
