@@ -1,3 +1,5 @@
+require "./routewig/security"
+require "./routewig/parameters"
 require "./routewig/request"
 require "./routewig/response"
 require "./routewig/openapi_parser"

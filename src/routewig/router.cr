@@ -30,13 +30,71 @@ module Routewig
     @routewig_fallthrough : Bool?
     @routewig_max_body_size : Int64?
     @routewig_max_body_size_set : Bool?
+    @routewig_security_schemes : Hash(String, SecurityScheme)?
+    @routewig_security_handlers : Hash(String, Proc(Request, String, Array(String), Bool))?
+    @routewig_default_responses : Hash(String, ResponseSpec)?
+    @routewig_unknown_param_policy : UnknownParamPolicy?
 
     def route_table : RouteTable
       @routewig_table ||= RouteTable.new
     end
 
+    def unknown_param_policy : UnknownParamPolicy
+      @routewig_unknown_param_policy || UnknownParamPolicy::Allow
+    end
+
+    def unknown_param_policy=(policy : UnknownParamPolicy) : UnknownParamPolicy
+      @routewig_unknown_param_policy = policy
+    end
+
     def default_headers : Hash(String, String)
       @routewig_default_headers ||= {} of String => String
+    end
+
+    def security_schemes : Hash(String, SecurityScheme)
+      @routewig_security_schemes ||= {} of String => SecurityScheme
+    end
+
+    def default_responses : Hash(String, ResponseSpec)
+      @routewig_default_responses ||= {} of String => ResponseSpec
+    end
+
+    # OpenAPI の `security` で参照されているが `register_security` 未登録のスキーム名一覧。
+    def unresolved_security_schemes : Array(String)
+      handlers = __routewig_security_handlers__
+      missing = [] of String
+      __routewig_entries__.each do |entry|
+        entry.security.each do |group|
+          group.each_key do |scheme_name|
+            unless handlers.has_key?(scheme_name) || missing.includes?(scheme_name)
+              missing << scheme_name
+            end
+          end
+        end
+      end
+      missing
+    end
+
+    # OpenAPI の `components.securitySchemes` のスキーム名に対応する検証ハンドラを登録する。
+    # ブロックが `false` / `nil` を返すと認証失敗（401）、`true` または任意のオブジェクトを返すと認証成功。
+    # `Bool` 以外の非 `nil` オブジェクトを返した場合は自動で `req.set_auth(result)` に格納される。
+    def register_security(scheme_name : String, &block : Request, String, Array(String) -> T) : self forall T
+      __routewig_security_handlers__[scheme_name] = ->(req : Request, credential : String, scopes : Array(String)) : Bool {
+        result = block.call(req, credential, scopes)
+        case result
+        when Nil
+          false
+        when Bool
+          if result
+            req.__routewig_set_auth_meta__(scheme_name, credential) unless req.auth_scheme
+          end
+          result
+        else
+          req.set_auth(result, scheme: scheme_name, credential: credential)
+          true
+        end
+      }
+      self
     end
 
     def unresolved_operations : Array(String)
@@ -73,6 +131,8 @@ module Routewig
       result = OpenApiParser.parse_file_with_warnings(path, base_path, strict)
       @routewig_entries = result.routes
       @routewig_warnings = result.warnings.dup
+      @routewig_security_schemes = result.security_schemes
+      @routewig_default_responses = result.default_responses
       __routewig_rebuild_table__
       self
     end
@@ -82,6 +142,8 @@ module Routewig
       result = OpenApiParser.parse_yaml_with_warnings(yaml, base_path, strict)
       @routewig_entries = result.routes
       @routewig_warnings = result.warnings.dup
+      @routewig_security_schemes = result.security_schemes
+      @routewig_default_responses = result.default_responses
       __routewig_rebuild_table__
       self
     end
@@ -106,29 +168,37 @@ module Routewig
 
     # リクエストが不正な場合の 400 レスポンス（本体側でオーバーライド可能）。
     def bad_request_response(req : Request, ex : BadRequestError? = nil) : Response
-      Response.new(400, {"Content-Type" => "application/json; charset=utf-8"}, %({"error":"bad_request"}))
+      default_error_response(req, 400, %({"error":"bad_request"}))
     end
 
     # ボディサイズが上限を超えた場合の 413 レスポンス（本体側でオーバーライド可能）。
     def payload_too_large_response(req : Request) : Response
-      Response.new(413, {"Content-Type" => "application/json; charset=utf-8"}, %({"error":"payload_too_large"}))
+      default_error_response(req, 413, %({"error":"payload_too_large"}))
+    end
+
+    # 認証が必要なルートで認証に失敗した場合の 401 レスポンス（本体側でオーバーライド可能）。
+    def unauthorized_response(req : Request, www_authenticate : String? = nil) : Response
+      extra = www_authenticate ? {"WWW-Authenticate" => www_authenticate} : nil
+      default_error_response(req, 401, %({"error":"unauthorized"}), extra)
     end
 
     # ハンドラやフック内で例外が発生した場合のフック（デフォルトは 500 JSON）。
     def on_error(req : Request, ex : Exception) : Response
       case ex
+      when UnauthorizedError
+        unauthorized_response(req, ex.www_authenticate)
       when BadRequestError
         bad_request_response(req, ex)
       when PayloadTooLargeError
         payload_too_large_response(req)
       else
-        Response.new(500, {"Content-Type" => "application/json; charset=utf-8"}, %({"error":"internal_server_error"}))
+        default_error_response(req, 500, %({"error":"internal_server_error"}))
       end
     end
 
     # ルートが見つからない場合の 404 レスポンス（本体側でオーバーライド可能）。
     def not_found_response(req : Request) : Response
-      Response.new(404, {"Content-Type" => "application/json; charset=utf-8"}, %({"error":"not_found"}))
+      default_error_response(req, 404, %({"error":"not_found"}))
     end
 
     def call(context : HTTP::Server::Context) : Nil
@@ -173,7 +243,9 @@ module Routewig
 
       # 第1段階: Content-Length が上限を超えていればディスパッチ前に 413 を返す
       if effective_limit && cl_exceeded?(context.request.headers, effective_limit)
-        res = safe_after_dispatch(req, payload_too_large_response(req))
+        res = payload_too_large_response(req)
+        res = apply_response_spec(entry, res)
+        res = safe_after_dispatch(req, res)
         safe_write_response(req, res, context.response, is_head)
         return
       end
@@ -182,18 +254,122 @@ module Routewig
       req.wrap_body_io!
 
       res = begin
-        if early = before_dispatch(req)
-          Response.from(early)
+        if auth_err = evaluate_security(entry, req)
+          auth_err
         else
-          matched.route.handler.call(req)
+          ParamValidator.parse_and_validate(entry, req, unknown_param_policy)
+          if early = before_dispatch(req)
+            Response.from(early)
+          else
+            matched.route.handler.call(req)
+          end
         end
       rescue ex : Exception
         on_error(req, ex)
       end
 
       res = payload_too_large_response(req) if req.body_limit_exceeded?
+      res = apply_response_spec(entry, res)
       res = safe_after_dispatch(req, res)
       safe_write_response(req, res, context.response, is_head)
+    end
+
+    private def resolve_response_spec(entry : RouteEntry?, status : Int32) : ResponseSpec?
+      entry.try(&.response_spec_for(status)) ||
+        OpenApiParser.lookup_response_spec(default_responses, status)
+    end
+
+    private def apply_response_spec(entry : RouteEntry?, res : Response) : Response
+      if spec = resolve_response_spec(entry, res.status)
+        res.apply_spec(spec)
+      else
+        res
+      end
+    end
+
+    private def default_error_response(
+      req : Request,
+      status : Int32,
+      fallback_body : String,
+      extra_headers : Hash(String, String)? = nil
+    ) : Response
+      spec = resolve_response_spec(req.route, status)
+      if spec && (spec.default_body || !spec.default_headers.empty? || spec.content_type)
+        res = Response.new(status, nil, spec.default_body || fallback_body)
+        res = res.apply_spec(spec)
+        if extra_headers
+          extra_headers.each do |k, v|
+            res.set_header(k, v) unless res.has_header?(k)
+          end
+        end
+        res
+      else
+        headers = {"Content-Type" => "application/json; charset=utf-8"}
+        if extra_headers
+          extra_headers.each { |k, v| headers[k] = v }
+        end
+        Response.new(status, headers, fallback_body)
+      end
+    end
+
+    # OpenAPI の `security` 要件を評価する。
+    # 通過した場合は `nil`、認証失敗時は 401 `Response` を返す（検証ハンドラ内の例外は再送出する）。
+    private def evaluate_security(entry : RouteEntry, req : Request) : Response?
+      return nil if entry.security.empty?
+
+      schemes = security_schemes
+      handlers = __routewig_security_handlers__
+      allow_anonymous = entry.security.any?(&.empty?)
+      credential_presented = false
+      last_error : Exception? = nil
+      www_auth : String? = nil
+
+      entry.security.each do |group|
+        next if group.empty?
+
+        group_ok = true
+        group.each do |scheme_name, scopes|
+          scheme = schemes[scheme_name]?
+          www_auth ||= scheme.try(&.www_authenticate_header)
+          handler = handlers[scheme_name]?
+
+          unless scheme && handler
+            group_ok = false
+            break
+          end
+
+          credential = scheme.extract_credential(req)
+          unless credential
+            group_ok = false
+            break
+          end
+
+          credential_presented = true
+          ok = begin
+            handler.call(req, credential, scopes)
+          rescue ex : Exception
+            last_error = ex
+            false
+          end
+
+          unless ok
+            group_ok = false
+            break
+          end
+        end
+
+        return nil if group_ok
+        req.__routewig_clear_auth__
+      end
+
+      return nil if allow_anonymous && !credential_presented
+      raise last_error if last_error
+      unauthorized_response(req, www_auth)
+    end
+
+    # :nodoc:
+    def __routewig_security_handlers__ : Hash(String, Proc(Request, String, Array(String), Bool))
+      @routewig_security_handlers ||= {} of String => Proc(Request, String, Array(String), Bool)
     end
 
     private def safe_after_dispatch(req : Request, res : Response) : Response
