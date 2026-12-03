@@ -13,7 +13,7 @@ module Routewig
     def initialize(
       @content_type : String? = nil,
       @default_headers : Hash(String, String) = {} of String => String,
-      @default_body : String? = nil
+      @default_body : String? = nil,
     )
     end
   end
@@ -44,11 +44,10 @@ module Routewig
       @responses : Hash(String, ResponseSpec) = {} of String => ResponseSpec,
       @security : Array(Hash(String, Array(String))) = [] of Hash(String, Array(String)),
       @parameters : Array(ParameterSpec) = [] of ParameterSpec,
-      @request_body : RequestBodySpec? = nil
+      @request_body : RequestBodySpec? = nil,
     )
     end
 
-    # OpenAPI 3 の優先順位（完全一致 -> 2XX レンジ -> default）でレスポンス定義を引く。
     def response_spec_for(status : Int32) : ResponseSpec?
       OpenApiParser.lookup_response_spec(@responses, status)
     end
@@ -64,13 +63,11 @@ module Routewig
       @routes : Array(RouteEntry) = [] of RouteEntry,
       @warnings : Array(String) = [] of String,
       @security_schemes : Hash(String, SecurityScheme) = {} of String => SecurityScheme,
-      @default_responses : Hash(String, ResponseSpec) = {} of String => ResponseSpec
+      @default_responses : Hash(String, ResponseSpec) = {} of String => ResponseSpec,
     )
     end
   end
 
-  # OpenAPI 3.x の YAML を寛容にパースする。
-  # `strict: false`（デフォルト）では省略や不正定義があっても例外で落とさず警告を記録する。
   module OpenApiParser
     HTTP_METHODS = %w[get post put patch delete head options]
 
@@ -137,8 +134,8 @@ module Routewig
           op_node = path_map[YAML::Any.new(http_method)]?.try(&.as_h?)
           next unless op_node
 
-          op_id = op_node[YAML::Any.new("operationId")]?.try(&.as_s?) ||
-                  op_node[YAML::Any.new("x-handler")]?.try(&.as_s?) ||
+          op_id = op_node[YAML::Any.new("x-handler")]?.try(&.as_s?) ||
+                  op_node[YAML::Any.new("operationId")]?.try(&.as_s?) ||
                   default_operation_id(http_method, full_path)
 
           controller_name = op_node[YAML::Any.new("x-controller")]?.try(&.as_s?)
@@ -186,7 +183,6 @@ module Routewig
       ParseResult.new(warnings: ["Invalid OpenAPI YAML: #{ex.message}"])
     end
 
-    # OpenAPI 3 の優先順位（完全一致 -> <N>XX レンジ -> default）でレスポンス定義を引く。
     def self.lookup_response_spec(responses : Hash(String, ResponseSpec), status : Int32) : ResponseSpec?
       return nil if responses.empty?
       responses[status.to_s]? ||
@@ -225,7 +221,7 @@ module Routewig
 
     private def self.merge_parameters(
       base : Array(ParameterSpec),
-      overrides : Array(ParameterSpec)
+      overrides : Array(ParameterSpec),
     ) : Array(ParameterSpec)
       return base.dup if overrides.empty?
       return overrides.dup if base.empty?
@@ -245,7 +241,7 @@ module Routewig
     private def self.extract_parameters(
       params_node : YAML::Any?,
       root : Hash(YAML::Any, YAML::Any),
-      warnings : Array(String)
+      warnings : Array(String),
     ) : Array(ParameterSpec)
       params = [] of ParameterSpec
       return params unless params_node
@@ -280,7 +276,7 @@ module Routewig
     private def self.extract_request_body(
       body_node : YAML::Any?,
       root : Hash(YAML::Any, YAML::Any),
-      warnings : Array(String)
+      warnings : Array(String),
     ) : RequestBodySpec?
       return nil unless body_node
       body_map = resolve_local_ref(body_node, root)
@@ -309,7 +305,7 @@ module Routewig
       warnings : Array(String),
       label : String,
       x_pattern : String?,
-      depth : Int32 = 0
+      depth : Int32 = 0,
     ) : ParamSchema
       if depth > 8 || schema_node.nil?
         pat = x_pattern.try { |p| compile_param_pattern(p, label, warnings) }
@@ -430,7 +426,6 @@ module Routewig
       JSON.parse(yaml_any_to_json(node))
     end
 
-    # 常に `\A(?:...)\z` で囲み、`^a|b$` のような選択子による部分一致を防ぐ。
     private def self.safe_compile_regex(pattern : String) : Regex?
       Regex.new("\\A(?:#{pattern})\\z")
     rescue ArgumentError
@@ -467,14 +462,14 @@ module Routewig
         num = m[1].to_i64
         unit = m[2]?
         multiplier = case unit
-                     when nil, "b"       then 1_i64
-                     when "kb", "k"      then 1000_i64
-                     when "kib"          then 1024_i64
-                     when "mb", "m"      then 1000_i64 * 1000_i64
-                     when "mib"          then 1024_i64 * 1024_i64
-                     when "gb", "g"      then 1000_i64 * 1000_i64 * 1000_i64
-                     when "gib"          then 1024_i64 * 1024_i64 * 1024_i64
-                     else                     return nil
+                     when nil, "b"  then 1_i64
+                     when "kb", "k" then 1000_i64
+                     when "kib"     then 1024_i64
+                     when "mb", "m" then 1000_i64 * 1000_i64
+                     when "mib"     then 1024_i64 * 1024_i64
+                     when "gb", "g" then 1000_i64 * 1000_i64 * 1000_i64
+                     when "gib"     then 1024_i64 * 1024_i64 * 1024_i64
+                     else                return nil
                      end
         num * multiplier
       end
@@ -484,7 +479,7 @@ module Routewig
 
     private def self.extract_responses(
       responses_node : YAML::Any?,
-      root : Hash(YAML::Any, YAML::Any)
+      root : Hash(YAML::Any, YAML::Any),
     ) : Hash(String, ResponseSpec)
       result = {} of String => ResponseSpec
       return result unless responses_node
@@ -539,7 +534,7 @@ module Routewig
     private def self.extract_default_body(
       media_type : String,
       raw_media_spec : YAML::Any,
-      root : Hash(YAML::Any, YAML::Any)
+      root : Hash(YAML::Any, YAML::Any),
     ) : String?
       media_map = resolve_local_ref(raw_media_spec, root)
       return nil unless media_map
@@ -573,7 +568,7 @@ module Routewig
     private def self.extract_object_properties_default(
       schema_map : Hash(YAML::Any, YAML::Any),
       root : Hash(YAML::Any, YAML::Any),
-      depth : Int32 = 0
+      depth : Int32 = 0,
     ) : String?
       return nil if depth > 8
       props = schema_map[YAML::Any.new("properties")]?.try(&.as_h?)
@@ -668,7 +663,7 @@ module Routewig
     private def self.resolve_local_ref(
       node : YAML::Any,
       root : Hash(YAML::Any, YAML::Any),
-      depth : Int32 = 0
+      depth : Int32 = 0,
     ) : Hash(YAML::Any, YAML::Any)?
       return nil if depth > 8
       map = node.as_h?

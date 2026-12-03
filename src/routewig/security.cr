@@ -1,7 +1,6 @@
 require "base64"
 
 module Routewig
-  # 認証エラーを表す例外（401 Unauthorized）。
   class UnauthorizedError < Exception
     getter www_authenticate : String?
 
@@ -10,11 +9,9 @@ module Routewig
     end
   end
 
-  # :nodoc:
   abstract class AuthBox
   end
 
-  # :nodoc:
   class TypedAuthBox(T) < AuthBox
     getter value : T
 
@@ -22,7 +19,6 @@ module Routewig
     end
   end
 
-  # OpenAPI 3 の `components.securitySchemes` の 1 スキームを表す構造体。
   struct SecurityScheme
     getter name : String
     getter type : String
@@ -37,11 +33,10 @@ module Routewig
       @scheme : String? = nil,
       @bearer_format : String? = nil,
       @in_location : String? = nil,
-      @param_name : String? = nil
+      @param_name : String? = nil,
     )
     end
 
-    # リクエストからこのスキームに対応するクレデンシャル文字列を抽出する。
     def extract_credential(req : Request) : String?
       case @type
       when "http"
@@ -55,7 +50,6 @@ module Routewig
       end
     end
 
-    # 401 レスポンスに付与する `WWW-Authenticate` ヘッダ値（HTTP 認証系のみ）。
     def www_authenticate_header : String?
       case @type
       when "http"

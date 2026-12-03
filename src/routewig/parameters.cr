@@ -1,18 +1,12 @@
 require "json"
 
 module Routewig
-  # YAML に未定義の入力パラメータ（クエリ / JSON ボディ）の扱いポリシー。
-  # Rails の Strong Parameters と同様にルータ単位で切り替えられる。
   enum UnknownParamPolicy
-    # 未定義パラメータもそのまま通す（デフォルト・後方互換）。
     Allow
-    # Rails Strong Parameters 方式：YAML で定義されたパラメータだけを残し、未定義は落とす。
     Strip
-    # 厳格方式：未定義パラメータが含まれていたら 400 Bad Request にする。
     Reject
   end
 
-  # OpenAPI 3 の `schema`（パラメータ・リクエストボディ共通）を表すクラス。
   class ParamSchema
     getter type : String?
     getter? nullable : Bool
@@ -41,12 +35,11 @@ module Routewig
       @required_fields : Array(String) = [] of String,
       @properties : Hash(String, ParamSchema)? = nil,
       @additional_properties : Bool? = nil,
-      @items : ParamSchema? = nil
+      @items : ParamSchema? = nil,
     )
     end
   end
 
-  # OpenAPI 3 の `parameters` の 1 項目（path / query / header / cookie）。
   struct ParameterSpec
     getter name : String
     getter location : String
@@ -57,12 +50,11 @@ module Routewig
       @name : String,
       @location : String,
       @required : Bool = false,
-      @schema : ParamSchema = ParamSchema.new
+      @schema : ParamSchema = ParamSchema.new,
     )
     end
   end
 
-  # OpenAPI 3 の `requestBody`（JSON ボディ）定義。
   struct RequestBodySpec
     getter? required : Bool
     getter content_type : String?
@@ -71,17 +63,16 @@ module Routewig
     def initialize(
       @required : Bool = false,
       @content_type : String? = nil,
-      @schema : ParamSchema? = nil
+      @schema : ParamSchema? = nil,
     )
     end
   end
 
-  # OpenAPI の `parameters` / `requestBody` 定義に沿ってリクエストをパース・検証・フィルタリングする。
   module ParamValidator
     def self.parse_and_validate(
       entry : RouteEntry,
       req : Request,
-      policy : UnknownParamPolicy = UnknownParamPolicy::Allow
+      policy : UnknownParamPolicy = UnknownParamPolicy::Allow,
     ) : Nil
       input = {} of String => JSON::Any
 
@@ -103,7 +94,6 @@ module Routewig
         end
       end
 
-      # 1. Request Body (JSON) — パスパラメータより先に処理し、パスパラメータがボディで上書きされないようにする
       if body_spec = entry.request_body
         if parsed_body = parse_and_validate_body(body_spec, req, policy)
           req.__routewig_set_permitted_body__(parsed_body)
@@ -113,7 +103,6 @@ module Routewig
         end
       end
 
-      # 2. Header / Cookie（定義済みのものだけ検証・取り込み。標準ヘッダ等は Reject 対象にしない）
       header_specs.each do |spec|
         if raw = req.headers[spec.name]?
           input[spec.name] = coerce_string_value(raw, spec.schema, "header '#{spec.name}'")
@@ -134,7 +123,6 @@ module Routewig
         end
       end
 
-      # 3. Query パラメータ
       query_params = req.query
       seen_query_keys = Set(String).new
 
@@ -165,13 +153,11 @@ module Routewig
         when UnknownParamPolicy::Reject
           raise BadRequestError.new("Unknown query parameter: #{k}")
         when UnknownParamPolicy::Strip
-          # Strong Parameters: 未定義クエリは落とす
         when UnknownParamPolicy::Allow
           input[k] = JSON::Any.new(v) unless input.has_key?(k)
         end
       end
 
-      # 4. Path パラメータ（最優先で input に格納）
       req.params.each do |name, raw|
         if spec = path_specs[name]?
           input[name] = coerce_string_value(raw, spec.schema, "path '#{name}'")
@@ -186,7 +172,7 @@ module Routewig
     private def self.parse_and_validate_body(
       body_spec : RequestBodySpec,
       req : Request,
-      policy : UnknownParamPolicy
+      policy : UnknownParamPolicy,
     ) : JSON::Any?
       ct = body_spec.content_type
       return nil unless ct && json_media_type?(ct)
@@ -250,7 +236,7 @@ module Routewig
       value : JSON::Any,
       schema : ParamSchema,
       policy : UnknownParamPolicy,
-      label : String
+      label : String,
     ) : JSON::Any
       if value.raw.nil?
         return value if schema.nullable? || schema.type.nil?
@@ -303,7 +289,7 @@ module Routewig
       obj : Hash(String, JSON::Any),
       schema : ParamSchema,
       policy : UnknownParamPolicy,
-      label : String
+      label : String,
     ) : JSON::Any
       props = schema.properties
 
@@ -339,13 +325,11 @@ module Routewig
           when UnknownParamPolicy::Reject
             raise BadRequestError.new("Unknown field: #{label}.#{k}")
           when UnknownParamPolicy::Strip
-            # Strong Parameters: 未定義フィールドは落とす
           when UnknownParamPolicy::Allow
             filtered[k] = v
           end
         end
       else
-        # properties 未定義の object
         schema.required_fields.each do |req_field|
           unless obj.has_key?(req_field)
             raise BadRequestError.new("Missing required field: #{label}.#{req_field}")

@@ -34,7 +34,7 @@ class SingleClassApi
     YAML
   end
 
-  # public ヘルパーがあってもコンパイルエラーにならない
+  # Public helper methods do not cause compile errors
   def format_name(name)
     "user:#{name}"
   end
@@ -70,7 +70,7 @@ end
 class UsersController
   include Routewig::Controller
 
-  # public ヘルパー（型注釈なし）は自動で除外される
+  # Untyped public helper methods are automatically excluded
   def helper_without_annotation(name)
     "ok:#{name}"
   end
@@ -269,7 +269,7 @@ describe Routewig do
     headers["X-Ctrl"].should eq("info")
     body.should eq(%({"id":"100","info":true}))
 
-    # 親クラス・子クラスのハンドラが両方呼べる
+    # Both parent and child controller handlers can be invoked
     status, _, body = dispatch_http(app, "GET", "/api/parent")
     status.should eq(200)
     body.should eq(%({"from":"parent"}))
@@ -278,7 +278,7 @@ describe Routewig do
     status.should eq(200)
     body.should eq(%({"from":"child"}))
 
-    # 余剰パスは 404
+    # Extra trailing path segments return 404
     status, _, _ = dispatch_http(app, "GET", "/api/users/100/info/email")
     status.should eq(404)
   end
@@ -293,14 +293,14 @@ describe Routewig do
 
     auth_headers = HTTP::Headers{"Authorization" => "Bearer token"}
 
-    # 例外が発生しても on_error + after_dispatch + default_headers が効く
+    # Exceptions still apply on_error, after_dispatch, and default_headers
     status, headers, body = dispatch_http(app, "GET", "/api/boom", headers: auth_headers)
     status.should eq(500)
     headers["X-Powered-By"].should eq("Routewig")
     headers["Access-Control-Allow-Origin"].should eq("*")
     body.should eq(%({"error":"internal_server_error"}))
 
-    # ボディ上限超過時は 413（req.body 経由・context.request.body 直接参照・Content-Length 事前チェック）
+    # Exceeding body limit returns 413 (via req.body, direct context.request.body read, and Content-Length pre-check)
     status, _, body = dispatch_http(app, "POST", "/api/upload", body: "0123456789abcdef_too_long", headers: auth_headers)
     status.should eq(413)
     body.should eq(%({"error":"payload_too_large"}))
@@ -313,7 +313,7 @@ describe Routewig do
     status, _, _ = dispatch_http(app, "POST", "/api/upload", body: "small", headers: cl_headers)
     status.should eq(413)
 
-    # x-max-body-size でルート単位に上限を緩和・無制限化できる
+    # x-max-body-size can relax or remove the limit per route
     large_body = "a" * 32
     status, _, body = dispatch_http(app, "POST", "/api/upload-large", body: large_body, headers: auth_headers)
     status.should eq(200)
@@ -324,13 +324,13 @@ describe Routewig do
     status.should eq(200)
     body.should eq(huge_body)
 
-    # ルータ全体を nil (無制限) にすることもできる
+    # Setting max_body_size to nil removes the limit router-wide
     app.max_body_size = nil
     status, _, body = dispatch_http(app, "POST", "/api/upload", body: huge_body, headers: auth_headers)
     status.should eq(200)
     body.should eq(huge_body)
 
-    # 不正なヘッダ JSON でもフォールバックする
+    # Malformed header JSON falls back safely
     status, _, body = dispatch_http(app, "GET", "/api/broken-header", headers: auth_headers)
     status.should eq(201)
     body.should eq(%({"ok":true}))
@@ -339,22 +339,22 @@ describe Routewig do
   it "blocks invalid UTF-8, control characters, swallowed 413, integer overflow, and bad response headers safely" do
     app = SplitAppRouter.new
 
-    # 1. 正規表現制約付きルートへの不正 UTF-8 (%FF) -> 500 ではなく 400
+    # 1. Invalid UTF-8 (%FF) on a regex-constrained route -> 400 instead of 500
     status, _, body = dispatch_http(app, "GET", "/api/re/%FF")
     status.should eq(400)
     body.should eq(%({"error":"bad_request"}))
 
-    # 2. 制御文字 (NUL %00) を含むパス -> 400
+    # 2. Path containing control character (NUL %00) -> 400
     status, _, body = dispatch_http(app, "GET", "/api/users/a%00b/info")
     status.should eq(400)
     body.should eq(%({"error":"bad_request"}))
 
-    # 3. ハンドラ内で PayloadTooLargeError を rescue して握りつぶしても 413 になる
+    # 3. Swallowing PayloadTooLargeError inside a handler still results in 413
     status, _, body = dispatch_http(app, "POST", "/api/upload-swallow", body: "0123456789abcdef_too_long")
     status.should eq(413)
     body.should eq(%({"error":"payload_too_large"}))
 
-    # 4. param_i32! の不正文字・オーバーフロー -> 500 ではなく 400
+    # 4. Invalid characters or integer overflow in param_i32! -> 400 instead of 500
     status, _, body = dispatch_http(app, "GET", "/api/int/99999999999999")
     status.should eq(400)
     body.should eq(%({"error":"bad_request"}))
@@ -363,7 +363,7 @@ describe Routewig do
     status.should eq(200)
     body.should eq("123")
 
-    # 5. write_to で ArgumentError (CRLF ヘッダ) が起きても on_error 経由の JSON 500 になる
+    # 5. ArgumentError (CRLF header injection) during write_to falls back to JSON 500 via on_error
     status, _, body = dispatch_http(app, "GET", "/api/bad-response-header")
     status.should eq(500)
     body.should eq(%({"error":"internal_server_error"}))
@@ -465,19 +465,19 @@ describe Routewig do
     status, headers, body = dispatch_http(app, "GET", "/echo/missing")
     status.should eq(404)
     headers["Content-Type"].should eq("application/json")
-    body.should eq(%({"message":"指定されたユーザーは見つかりませんでした"}))
+    body.should eq(%({"message":"User not found"}))
 
     # Custom body is NOT overwritten by OpenAPI default body
     status, headers, body = dispatch_http(app, "GET", "/echo/custom404")
     status.should eq(404)
     headers["Content-Type"].should eq("application/json")
-    body.should eq(%({"message":"カスタム404"}))
+    body.should eq(%({"message":"Custom 404"}))
 
     # text/plain default body is returned as plain text without JSON quotes
     status, headers, body = dispatch_http(app, "GET", "/echo/gone")
     status.should eq(410)
     headers["Content-Type"].should eq("text/plain")
-    body.should eq("指定されたユーザーは見つかりませんでした")
+    body.should eq("User not found")
 
     # Top-level x-default-responses applies to unmatched 404 as well
     status, headers, body = dispatch_http(app, "GET", "/no-such-route")
@@ -902,14 +902,14 @@ class OpenApiResponseHeaderApp
                       properties:
                         message:
                           type: string
-                          default: 指定されたユーザーは見つかりませんでした
+                          default: User not found
               "410":
                 description: gone
                 content:
                   text/plain:
                     schema:
                       type: string
-                      default: 指定されたユーザーは見つかりませんでした
+                      default: User not found
     YAML
   end
 
@@ -928,7 +928,7 @@ class OpenApiResponseHeaderApp
     when "missing"
       {404, nil}
     when "custom404"
-      {404, {message: "カスタム404"}}
+      {404, {message: "Custom 404"}}
     when "gone"
       {410, nil}
     else
