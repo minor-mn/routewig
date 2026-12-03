@@ -25,6 +25,9 @@ class SingleClassApi
         /items/{id}:
           get:
             operationId: get-item
+        /users/{id}:
+          get:
+            operationId: getUser
         /unimplemented:
           get:
             operationId: notImplementedYet
@@ -44,6 +47,11 @@ class SingleClassApi
   def get_item(req : Routewig::Request)
     id = req.params["id"]
     {200, {"X-Item-Id" => id}.to_json, {id: id}.to_json}
+  end
+
+  def get_user(req : Routewig::Request)
+    id = req.params["id"]
+    {200, {"X-User" => id}, {id: id}}
   end
 end
 
@@ -221,6 +229,12 @@ describe Routewig do
     headers["X-Item-Id"].should eq("42 ok")
     body.should eq(%({"id":"42 ok"}))
 
+    status, headers, body = dispatch_http(app, "GET", "/users/alice")
+    status.should eq(200)
+    headers["X-User"].should eq("alice")
+    headers["Content-Type"].should eq("application/json; charset=utf-8")
+    body.should eq(%({"id":"alice"}))
+
     # HEAD falls back to GET with empty body
     status, headers, body = dispatch_http(app, "HEAD", "/healthz")
     status.should eq(200)
@@ -366,5 +380,559 @@ describe Routewig do
     status, _, body = dispatch_http(app, "GET", "/static/file.txt")
     status.should eq(200)
     body.should eq("from_next")
+  end
+
+  it "supports raw Hash/NamedTuple/Nil headers and auto-JSON-serializable bodies" do
+    id = "42"
+
+    # Hash(String, String) + NamedTuple (the exact style `{200, {"X-User" => id}, {id: id}}`)
+    res1 = Routewig::Response.from({200, {"X-User" => id}, {id: id}})
+    res1.status.should eq(200)
+    res1.headers.should eq({"X-User" => ["42"]})
+    res1.body.should eq(%({"id":"42"}))
+
+    # Mixed Hash(String, String | Array(String)) + Array
+    res2 = Routewig::Response.from({200, {"X-Ctrl" => "users", "Set-Cookie" => ["a=1", "b=2"]}, ["alice", "bob"]})
+    res2.headers.should eq({"X-Ctrl" => ["users"], "Set-Cookie" => ["a=1", "b=2"]})
+    res2.body.should eq(%(["alice","bob"]))
+
+    # NamedTuple headers + Hash body
+    res3 = Routewig::Response.from({201, {"X-Custom": "yes", "Set-Cookie": ["c=3", "d=4"]}, {"ok" => true}})
+    res3.status.should eq(201)
+    res3.headers.should eq({"X-Custom" => ["yes"], "Set-Cookie" => ["c=3", "d=4"]})
+    res3.body.should eq(%({"ok":true}))
+
+    # Nil headers + Nil body (e.g. 204 No Content)
+    res4 = Routewig::Response.from({204, nil, nil})
+    res4.status.should eq(204)
+    res4.headers.should be_empty
+    res4.body.should eq("")
+
+    # String body is kept as-is without double JSON encoding
+    res5 = Routewig::Response.from({200, {"Content-Type" => "text/plain"}, "hello"})
+    res5.body.should eq("hello")
+
+    # Union types for headers and body
+    maybe_headers : Hash(String, String)? = {"X-Flag" => "1"}
+    maybe_body : String | NamedTuple(id: String) = {id: id}
+    res6 = Routewig::Response.from({200, maybe_headers, maybe_body})
+    res6.headers.should eq({"X-Flag" => ["1"]})
+    res6.body.should eq(%({"id":"42"}))
+
+    maybe_body = "plain"
+    res7 = Routewig::Response.from({200, nil.as(Hash(String, String)?), maybe_body})
+    res7.headers.should be_empty
+    res7.body.should eq("plain")
+
+    # 2-element tuple `{status, body}` omitting headers
+    res8 = Routewig::Response.from({200, {id: id}})
+    res8.status.should eq(200)
+    res8.headers.should be_empty
+    res8.body.should eq(%({"id":"42"}))
+
+    res9 = Routewig::Response.from({204, nil})
+    res9.status.should eq(204)
+    res9.body.should eq("")
+  end
+
+  it "applies OpenAPI response headers and Content-Type automatically and lets handlers override them" do
+    app = OpenApiResponseHeaderApp.new
+
+    # 2-element tuple `{200, "pong"}` gets Cache-Control and text/plain from OpenAPI
+    status, headers, body = dispatch_http(app, "GET", "/ping")
+    status.should eq(200)
+    headers["Content-Type"].should eq("text/plain")
+    headers["Cache-Control"].should eq("no-store")
+    headers["X-Powered-By"].should eq("Routewig")
+    body.should eq("pong")
+
+    # Handler explicit headers override OpenAPI defaults (case-insensitively)
+    status, headers, body = dispatch_http(app, "GET", "/ping-override")
+    status.should eq(200)
+    headers["Content-Type"].should eq("text/html")
+    headers["Cache-Control"].should eq("public, max-age=60")
+    headers["X-Static"].should eq("from-spec")
+    body.should eq("<h1>pong</h1>")
+
+    # 2-element tuple `{200, {id: id}}` with JSON default
+    status, headers, body = dispatch_http(app, "GET", "/echo/77")
+    status.should eq(200)
+    headers["Content-Type"].should eq("application/json")
+    headers["X-Api-Version"].should eq("1")
+    body.should eq(%({"id":"77"}))
+
+    # Empty body (`{404, nil}`) falls back to OpenAPI JSON default body
+    status, headers, body = dispatch_http(app, "GET", "/echo/missing")
+    status.should eq(404)
+    headers["Content-Type"].should eq("application/json")
+    body.should eq(%({"message":"指定されたユーザーは見つかりませんでした"}))
+
+    # Custom body is NOT overwritten by OpenAPI default body
+    status, headers, body = dispatch_http(app, "GET", "/echo/custom404")
+    status.should eq(404)
+    headers["Content-Type"].should eq("application/json")
+    body.should eq(%({"message":"カスタム404"}))
+
+    # text/plain default body is returned as plain text without JSON quotes
+    status, headers, body = dispatch_http(app, "GET", "/echo/gone")
+    status.should eq(410)
+    headers["Content-Type"].should eq("text/plain")
+    body.should eq("指定されたユーザーは見つかりませんでした")
+
+    # Top-level x-default-responses applies to unmatched 404 as well
+    status, headers, body = dispatch_http(app, "GET", "/no-such-route")
+    status.should eq(404)
+    headers["Content-Type"].should eq("application/json")
+    body.should eq(%({"error":"route_not_found"}))
+  end
+
+  it "enforces OpenAPI securitySchemes (bearer, apiKey, optional auth, scopes, fail-closed)" do
+    app = SecurityDemoApp.new
+    app.unresolved_security_schemes.should eq(["unregisteredAuth"])
+
+    # 1. Public route (`security: []`) succeeds without credentials
+    status, _, body = dispatch_http(app, "GET", "/healthz")
+    status.should eq(200)
+    body.should eq(%({"status":"ok"}))
+
+    # 2. Protected route (inherits top-level `bearerAuth`) rejects missing/invalid token with 401 + WWW-Authenticate
+    status, headers, body = dispatch_http(app, "GET", "/me")
+    status.should eq(401)
+    headers["WWW-Authenticate"].should eq("Bearer")
+    body.should eq(%({"error":"unauthorized"}))
+
+    bad_headers = HTTP::Headers{"Authorization" => "Bearer invalid"}
+    status, headers, body = dispatch_http(app, "GET", "/me", headers: bad_headers)
+    status.should eq(401)
+    headers["WWW-Authenticate"].should eq("Bearer")
+
+    # Token binding failure raises custom error -> routed to on_error
+    mismatch_headers = HTTP::Headers{"Authorization" => "Bearer valid-alice", "X-Device" => "wrong"}
+    status, _, body = dispatch_http(app, "GET", "/me", headers: mismatch_headers)
+    status.should eq(401)
+    body.should eq(%({"error":"binding_mismatch"}))
+
+    # Valid bearer token + matching binding header -> populates typed auth & credential
+    ok_headers = HTTP::Headers{"Authorization" => "Bearer valid-alice", "X-Device" => "dev1"}
+    status, _, body = dispatch_http(app, "GET", "/me", headers: ok_headers)
+    status.should eq(200)
+    body.should eq(%({"user":"alice","scheme":"bearerAuth","token":"valid-alice"}))
+
+    # 3. Optional auth (`security: [{}, { bearerAuth: [] }]`)
+    status, _, body = dispatch_http(app, "POST", "/register/options")
+    status.should eq(200)
+    body.should eq(%({"user":null}))
+
+    status, _, body = dispatch_http(app, "POST", "/register/options", headers: ok_headers)
+    status.should eq(200)
+    body.should eq(%({"user":"alice"}))
+
+    status, _, _ = dispatch_http(app, "POST", "/register/options", headers: bad_headers)
+    status.should eq(401)
+
+    # 4. Internal API key scheme (`type: apiKey, in: header`)
+    status, headers, _ = dispatch_http(app, "POST", "/internal/purge")
+    status.should eq(401)
+    headers.has_key?("WWW-Authenticate").should be_false
+
+    internal_headers = HTTP::Headers{"X-Internal-Token" => "secret-internal"}
+    status, _, body = dispatch_http(app, "POST", "/internal/purge", headers: internal_headers)
+    status.should eq(200)
+    body.should eq(%({"purged":true,"scheme":"internalAuth"}))
+
+    # 5. Scopes check (`admin` scope)
+    status, _, _ = dispatch_http(app, "GET", "/admin", headers: ok_headers)
+    status.should eq(401)
+
+    admin_headers = HTTP::Headers{"Authorization" => "Bearer valid-admin", "X-Device" => "dev1"}
+    status, _, body = dispatch_http(app, "GET", "/admin", headers: admin_headers)
+    status.should eq(200)
+    body.should eq(%({"admin":"root"}))
+
+    # 6. Unregistered security scheme fails closed with 401
+    status, _, _ = dispatch_http(app, "GET", "/unregistered", headers: ok_headers)
+    status.should eq(401)
+  end
+
+  it "parses, validates, and filters OpenAPI parameters and requestBody with UnknownParamPolicy (Allow / Strip / Reject)" do
+    app = ParamValidationDemoApp.new
+
+    # 1. Valid path/query/body with default completion and path-param protection
+    status, _, body = dispatch_http(
+      app,
+      "POST",
+      "/items/42?verbose=true&extra_q=hi",
+      body: %({"id":999,"title":"hello","count":3,"extra_b":"keep"}),
+      headers: HTTP::Headers{"Content-Type" => "application/json"}
+    )
+    status.should eq(200)
+    parsed = JSON.parse(body)
+    parsed["id"].as_i.should eq(42) # path param is not overwritten by body
+    parsed["page"].as_i.should eq(1) # default value from OpenAPI
+    parsed["verbose"].as_bool.should be_true
+    parsed["title"].as_s.should eq("hello")
+    parsed["count"].as_i.should eq(3)
+    parsed["keys"].as_a.map(&.as_s).should contain("extra_q")
+    parsed["keys"].as_a.map(&.as_s).should contain("extra_b")
+
+    # 2. Invalid path type / query constraint / missing required body field -> 400
+    dispatch_http(app, "POST", "/items/not-an-int", body: %({"title":"hello"})).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42?page=0", body: %({"title":"hello"})).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42?order=random", body: %({"title":"hello"})).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42", body: %({"count":3})).first.should eq(400) # missing required title
+    dispatch_http(app, "POST", "/items/42", body: %({"title":"hello","count":"bad"})).first.should eq(400)
+
+    # 3. Strip policy (Rails Strong Parameters style) drops unknown query & body fields
+    app.unknown_param_policy = Routewig::UnknownParamPolicy::Strip
+    status, _, body = dispatch_http(
+      app,
+      "POST",
+      "/items/42?page=2&extra_q=dropme",
+      body: %({"title":"hello","extra_b":"dropme"})
+    )
+    status.should eq(200)
+    parsed = JSON.parse(body)
+    parsed["page"].as_i.should eq(2)
+    keys = parsed["keys"].as_a.map(&.as_s)
+    keys.should_not contain("extra_q")
+    keys.should_not contain("extra_b")
+    parsed["body_keys"].as_a.map(&.as_s).should eq(["title"])
+
+    # 4. Reject policy rejects unknown query or body fields with 400
+    app.unknown_param_policy = Routewig::UnknownParamPolicy::Reject
+    dispatch_http(app, "POST", "/items/42?extra_q=nope", body: %({"title":"hello"})).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42", body: %({"title":"hello","extra_b":"nope"})).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42?page=2", body: %({"title":"hello"})).first.should eq(200)
+
+    # 5. Per-schema `additionalProperties: false` rejects unknown body fields even under Allow policy
+    app.unknown_param_policy = Routewig::UnknownParamPolicy::Allow
+    dispatch_http(app, "POST", "/strict", body: %({"name":"ok","extra":1})).first.should eq(400)
+    status, _, body = dispatch_http(app, "POST", "/strict", body: %({"name":"ok"}))
+    status.should eq(200)
+    JSON.parse(body)["name"].as_s.should eq("ok")
+  end
+end
+
+class ParamValidationDemoApp
+  include Routewig::Router
+
+  def initialize
+    load_openapi_yaml(<<-YAML)
+      openapi: 3.0.3
+      paths:
+        /items/{id}:
+          post:
+            operationId: update_item
+            parameters:
+              - name: id
+                in: path
+                required: true
+                schema:
+                  type: integer
+                  minimum: 1
+              - name: page
+                in: query
+                schema:
+                  type: integer
+                  minimum: 1
+                  default: 1
+              - name: verbose
+                in: query
+                schema:
+                  type: boolean
+                  default: false
+              - name: order
+                in: query
+                schema:
+                  type: string
+                  enum: ["asc", "desc"]
+            requestBody:
+              required: true
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    required: ["title"]
+                    properties:
+                      title:
+                        type: string
+                        minLength: 1
+                        maxLength: 50
+                      count:
+                        type: integer
+                        minimum: 0
+        /strict:
+          post:
+            operationId: strict_create
+            requestBody:
+              required: true
+              content:
+                application/json:
+                  schema:
+                    type: object
+                    additionalProperties: false
+                    required: ["name"]
+                    properties:
+                      name:
+                        type: string
+    YAML
+  end
+
+  def update_item(req : Routewig::Request)
+    {
+      200,
+      {
+        id:        req.int("id"),
+        page:      req.int("page"),
+        verbose:   req.bool("verbose"),
+        title:     req.str("title"),
+        count:     req.int?("count"),
+        keys:      req.input.keys.sort,
+        body_keys: req.permitted_body.try(&.as_h?).try(&.keys.sort) || [] of String,
+      },
+    }
+  end
+
+  def strict_create(req : Routewig::Request)
+    {200, {name: req.str("name")}}
+  end
+end
+
+struct TestAuthUser
+  getter name : String
+  getter scopes : Array(String)
+
+  def initialize(@name : String, @scopes : Array(String) = [] of String)
+  end
+end
+
+class BindingMismatchError < Exception
+end
+
+class SecurityDemoApp
+  include Routewig::Router
+
+  def initialize
+    load_openapi_yaml(<<-YAML)
+      openapi: 3.0.3
+      components:
+        securitySchemes:
+          bearerAuth:
+            type: http
+            scheme: bearer
+            bearerFormat: JWT
+          internalAuth:
+            type: apiKey
+            in: header
+            name: X-Internal-Token
+          unregisteredAuth:
+            type: http
+            scheme: bearer
+      security:
+        - bearerAuth: []
+      paths:
+        /healthz:
+          get:
+            operationId: healthz
+            security: []
+        /me:
+          get:
+            operationId: get_me
+        /register/options:
+          post:
+            operationId: register_options
+            security:
+              - {}
+              - bearerAuth: []
+        /internal/purge:
+          post:
+            operationId: purge
+            security:
+              - internalAuth: []
+        /admin:
+          get:
+            operationId: admin_panel
+            security:
+              - bearerAuth:
+                  - admin
+        /unregistered:
+          get:
+            operationId: unregistered_route
+            security:
+              - unregisteredAuth: []
+    YAML
+
+    register_security("bearerAuth") do |req, token, scopes|
+      user = case token
+             when "valid-alice"
+               TestAuthUser.new("alice", ["read"])
+             when "valid-admin"
+               TestAuthUser.new("root", ["read", "admin"])
+             else
+               next nil
+             end
+      if req.headers["X-Device"]? != "dev1"
+        raise BindingMismatchError.new("binding_mismatch")
+      end
+      next nil unless scopes.all? { |s| user.scopes.includes?(s) }
+      user
+    end
+
+    register_security("internalAuth") do |_req, token, _scopes|
+      token == "secret-internal"
+    end
+  end
+
+  def on_error(req : Routewig::Request, ex : Exception) : Routewig::Response
+    case ex
+    when BindingMismatchError
+      Routewig::Response.new(401, {"Content-Type" => "application/json; charset=utf-8"}, {error: "binding_mismatch"}.to_json)
+    else
+      super
+    end
+  end
+
+  @[Routewig::Operation]
+  def healthz
+    {200, {status: "ok"}}
+  end
+
+  def get_me(req : Routewig::Request)
+    user = req.auth!(TestAuthUser)
+    {200, {user: user.name, scheme: req.auth_scheme, token: req.auth_credential}}
+  end
+
+  def register_options(req : Routewig::Request)
+    user = req.auth?(TestAuthUser)
+    {200, {user: user.try(&.name)}}
+  end
+
+  def purge(req : Routewig::Request)
+    {200, {purged: true, scheme: req.auth_scheme}}
+  end
+
+  def admin_panel(req : Routewig::Request)
+    user = req.auth!(TestAuthUser)
+    {200, {admin: user.name}}
+  end
+
+  @[Routewig::Operation]
+  def unregistered_route
+    {200, {ok: true}}
+  end
+end
+
+class OpenApiResponseHeaderApp
+  include Routewig::Router
+
+  def initialize
+    default_headers["X-Powered-By"] = "Routewig"
+    default_headers["Cache-Control"] = "private"
+    load_openapi_yaml(<<-YAML)
+      openapi: 3.0.3
+      components:
+        responses:
+          GlobalNotFound:
+            description: route not found
+            content:
+              application/json:
+                schema:
+                  type: object
+                  default:
+                    error: route_not_found
+      x-default-responses:
+        "404":
+          $ref: "#/components/responses/GlobalNotFound"
+      paths:
+        /ping:
+          get:
+            operationId: ping
+            responses:
+              "200":
+                description: ok
+                headers:
+                  Cache-Control:
+                    schema:
+                      type: string
+                      default: no-store
+                content:
+                  text/plain:
+                    schema:
+                      type: string
+        /ping-override:
+          get:
+            operationId: pingOverride
+            responses:
+              "200":
+                description: ok
+                headers:
+                  Cache-Control:
+                    schema:
+                      type: string
+                      default: no-store
+                  X-Static:
+                    schema:
+                      type: string
+                      default: from-spec
+                content:
+                  text/plain:
+                    schema:
+                      type: string
+        /echo/{id}:
+          get:
+            operationId: echo
+            responses:
+              "200":
+                description: ok
+                headers:
+                  X-Api-Version:
+                    schema:
+                      type: integer
+                      default: 1
+                content:
+                  application/json:
+                    schema:
+                      type: object
+              "404":
+                description: not found
+                content:
+                  application/json:
+                    schema:
+                      type: object
+                      properties:
+                        message:
+                          type: string
+                          default: 指定されたユーザーは見つかりませんでした
+              "410":
+                description: gone
+                content:
+                  text/plain:
+                    schema:
+                      type: string
+                      default: 指定されたユーザーは見つかりませんでした
+    YAML
+  end
+
+  @[Routewig::Operation]
+  def ping
+    {200, "pong"}
+  end
+
+  @[Routewig::Operation]
+  def ping_override
+    {200, {"content-type" => "text/html", "cache-control" => "public, max-age=60"}, "<h1>pong</h1>"}
+  end
+
+  def echo(req : Routewig::Request)
+    case req.params["id"]
+    when "missing"
+      {404, nil}
+    when "custom404"
+      {404, {message: "カスタム404"}}
+    when "gone"
+      {410, nil}
+    else
+      {200, {id: req.params["id"]}}
+    end
   end
 end

@@ -4,7 +4,7 @@ require "json"
 module Routewig
   # コントローラハンドラが返すレスポンスを表す構造体。
   #
-  # ハンドラからは `{status, headers_json, body}` などのタプルを返すだけで
+  # ハンドラからは `{status, headers, body}` のタプルを返すだけで
   # 自動的に `Routewig::Response` へ変換される。
   struct Response
     property status : Int32
@@ -13,7 +13,7 @@ module Routewig
 
     def initialize(
       @status : Int32 = 200,
-      headers : Hash(String, String) | Hash(String, Array(String)) | Nil = nil,
+      headers : Hash(String, String) | Hash(String, Array(String)) | Hash(String, String | Array(String)) | Nil = nil,
       @body : String = ""
     )
       @headers = {} of String => Array(String)
@@ -37,19 +37,87 @@ module Routewig
       (@headers[key] ||= [] of String) << value
     end
 
+    def has_header?(key : String) : Bool
+      @headers.each_key do |k|
+        return true if k.compare(key, case_insensitive: true) == 0
+      end
+      false
+    end
+
+    # OpenAPI の `responses.<status>` 定義から未指定のヘッダ・Content-Type・デフォルトボディを補完する。
+    # ハンドラや `on_error` が既に設定したヘッダやボディは上書きしない。
+    def apply_spec(spec : ResponseSpec) : Response
+      spec.default_headers.each do |k, v|
+        set_header(k, v) unless has_header?(k)
+      end
+      if (ct = spec.content_type) && !has_header?("Content-Type")
+        set_header("Content-Type", ct)
+      end
+      if @body.empty? && (default_body = spec.default_body)
+        @body = default_body
+      end
+      self
+    end
+
     def self.from(raw : Response) : Response
       raw
     end
 
-    # `{200, "{\"Cache-Control\":\"no-store\"}", body}` や Hash / NamedTuple / Nil を統一的に変換する。
-    # 想定外のヘッダ型はコンパイルエラーとし、文字列 JSON のパース失敗時のみ安全にフォールバックする。
-    def self.from(raw : Tuple(Int32, T, String)) : Response forall T
-      status, raw_headers, body = raw
-      {% if T == String %}
-        new(status, parse_headers_json(raw_headers), body)
-      {% elsif T == Hash(String, String) || T == Hash(String, Array(String)) %}
-        new(status, raw_headers, body)
-      {% elsif T < NamedTuple %}
+    # `{200, {id: id}}` のようなヘッダ省略タプルを `Routewig::Response` へ変換する。
+    def self.from(raw : Tuple(Int32, B)) : Response forall B
+      status, raw_body = raw
+      new(status, nil, serialize_body(raw_body))
+    end
+
+    # `{200, {"X-User" => id}, {id: id}}` のようなタプルを統一的に変換する。
+    # ヘッダは Hash / NamedTuple / JSON 文字列 / Nil をサポートし、想定外の型はコンパイルエラーとする。
+    # ボディは String はそのまま、Nil は空文字、その他の型は `to_json` でシリアライズする。
+    def self.from(raw : Tuple(Int32, H, B)) : Response forall H, B
+      status, raw_headers, raw_body = raw
+      new(status, normalize_headers(raw_headers), serialize_body(raw_body))
+    end
+
+    private def self.serialize_body(raw_body) : String
+      case raw_body
+      when String
+        raw_body
+      when Nil
+        ""
+      else
+        raw_body.to_json
+      end
+    end
+
+    private def self.normalize_headers(raw_headers) : Hash(String, Array(String))
+      case raw_headers
+      when String
+        parse_headers_json(raw_headers)
+      when Nil
+        {} of String => Array(String)
+      when Hash(String, String)
+        map = {} of String => Array(String)
+        raw_headers.each do |k, v|
+          map[k] = [v]
+        end
+        map
+      when Hash(String, Array(String))
+        map = {} of String => Array(String)
+        raw_headers.each do |k, v|
+          map[k] = v.dup
+        end
+        map
+      when Hash(String, String | Array(String))
+        map = {} of String => Array(String)
+        raw_headers.each do |k, v|
+          case v
+          when Array(String)
+            map[k] = v.dup
+          when String
+            map[k] = [v]
+          end
+        end
+        map
+      when NamedTuple
         map = {} of String => Array(String)
         raw_headers.each do |k, v|
           if v.is_a?(Array)
@@ -58,12 +126,14 @@ module Routewig
             map[k.to_s] = [v.to_s]
           end
         end
-        new(status, map, body)
-      {% elsif T == Nil %}
-        new(status, nil, body)
-      {% else %}
-        {% raise "Unsupported Routewig response header type: #{T}. Expected String (JSON), Hash(String, String), Hash(String, Array(String)), NamedTuple, or Nil." %}
-      {% end %}
+        map
+      else
+        raise_unsupported_header_type(raw_headers)
+      end
+    end
+
+    private def self.raise_unsupported_header_type(raw_headers : T) : NoReturn forall T
+      {% raise "Unsupported Routewig response header type: #{T}. Expected String (JSON), Hash(String, String), Hash(String, Array(String)), Hash(String, String | Array(String)), NamedTuple, or Nil." %}
     end
 
     def self.parse_headers_json(json_str : String) : Hash(String, Array(String))
