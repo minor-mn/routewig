@@ -1,7 +1,6 @@
 require "http/server"
 
 module Routewig
-  # ルータにマウントされたコントローラ情報。
   struct MountedController
     getter controller : Controller
     getter tag : String?
@@ -11,8 +10,6 @@ module Routewig
     end
   end
 
-  # OpenAPI の YAML を読み込み、メモリ上の最適化されたルーティングテーブルへ
-  # マウントされたコントローラ（または自身）を結びつけるルータモジュール。
   module Router
     include HTTP::Handler
 
@@ -59,7 +56,6 @@ module Routewig
       @routewig_default_responses ||= {} of String => ResponseSpec
     end
 
-    # OpenAPI の `security` で参照されているが `register_security` 未登録のスキーム名一覧。
     def unresolved_security_schemes : Array(String)
       handlers = __routewig_security_handlers__
       missing = [] of String
@@ -75,9 +71,6 @@ module Routewig
       missing
     end
 
-    # OpenAPI の `components.securitySchemes` のスキーム名に対応する検証ハンドラを登録する。
-    # ブロックが `false` / `nil` を返すと認証失敗（401）、`true` または任意のオブジェクトを返すと認証成功。
-    # `Bool` 以外の非 `nil` オブジェクトを返した場合は自動で `req.set_auth(result)` に格納される。
     def register_security(scheme_name : String, &block : Request, String, Array(String) -> T) : self forall T
       __routewig_security_handlers__[scheme_name] = ->(req : Request, credential : String, scopes : Array(String)) : Bool {
         result = block.call(req, credential, scopes)
@@ -126,7 +119,6 @@ module Routewig
       @routewig_max_body_size = value
     end
 
-    # 初回起動時に OpenAPI YAML ファイルを読み込む。
     def load_openapi_file(path : String, base_path : String = "", strict : Bool = false) : self
       result = OpenApiParser.parse_file_with_warnings(path, base_path, strict)
       @routewig_entries = result.routes
@@ -137,7 +129,6 @@ module Routewig
       self
     end
 
-    # 初回起動時に OpenAPI YAML 文字列を読み込む。
     def load_openapi_yaml(yaml : String, base_path : String = "", strict : Bool = false) : self
       result = OpenApiParser.parse_yaml_with_warnings(yaml, base_path, strict)
       @routewig_entries = result.routes
@@ -148,7 +139,6 @@ module Routewig
       self
     end
 
-    # コントローラをルータにマウントする。
     def mount(controller : Controller, tag : String? = nil, name : String? = nil) : self
       ctrl_name = name || controller.class.name.split("::").last
       __routewig_controllers__ << MountedController.new(controller, tag, ctrl_name)
@@ -156,33 +146,27 @@ module Routewig
       self
     end
 
-    # リクエスト処理前のフック（認証チェック等）。レスポンスを返すとハンドラをスキップする。
     def before_dispatch(req : Request)
       nil
     end
 
-    # リクエスト処理後のフック（CORS ヘッダ付与やログ出力等）。
     def after_dispatch(req : Request, res : Response) : Response
       res
     end
 
-    # リクエストが不正な場合の 400 レスポンス（本体側でオーバーライド可能）。
     def bad_request_response(req : Request, ex : BadRequestError? = nil) : Response
       default_error_response(req, 400, %({"error":"bad_request"}))
     end
 
-    # ボディサイズが上限を超えた場合の 413 レスポンス（本体側でオーバーライド可能）。
     def payload_too_large_response(req : Request) : Response
       default_error_response(req, 413, %({"error":"payload_too_large"}))
     end
 
-    # 認証が必要なルートで認証に失敗した場合の 401 レスポンス（本体側でオーバーライド可能）。
     def unauthorized_response(req : Request, www_authenticate : String? = nil) : Response
       extra = www_authenticate ? {"WWW-Authenticate" => www_authenticate} : nil
       default_error_response(req, 401, %({"error":"unauthorized"}), extra)
     end
 
-    # ハンドラやフック内で例外が発生した場合のフック（デフォルトは 500 JSON）。
     def on_error(req : Request, ex : Exception) : Response
       case ex
       when UnauthorizedError
@@ -196,7 +180,6 @@ module Routewig
       end
     end
 
-    # ルートが見つからない場合の 404 レスポンス（本体側でオーバーライド可能）。
     def not_found_response(req : Request) : Response
       default_error_response(req, 404, %({"error":"not_found"}))
     end
@@ -241,7 +224,6 @@ module Routewig
       effective_limit = entry.has_max_body_size? ? entry.max_body_size : max_body_size
       req = Request.new(context, matched.params, entry, max_body_size: effective_limit)
 
-      # 第1段階: Content-Length が上限を超えていればディスパッチ前に 413 を返す
       if effective_limit && cl_exceeded?(context.request.headers, effective_limit)
         res = payload_too_large_response(req)
         res = apply_response_spec(entry, res)
@@ -250,7 +232,6 @@ module Routewig
         return
       end
 
-      # 第2段階: どこからボディを読まれても制限が効くよう IO をラップする
       req.wrap_body_io!
 
       res = begin
@@ -291,7 +272,7 @@ module Routewig
       req : Request,
       status : Int32,
       fallback_body : String,
-      extra_headers : Hash(String, String)? = nil
+      extra_headers : Hash(String, String)? = nil,
     ) : Response
       spec = resolve_response_spec(req.route, status)
       if spec && (spec.default_body || !spec.default_headers.empty? || spec.content_type)
@@ -312,8 +293,6 @@ module Routewig
       end
     end
 
-    # OpenAPI の `security` 要件を評価する。
-    # 通過した場合は `nil`、認証失敗時は 401 `Response` を返す（検証ハンドラ内の例外は再送出する）。
     private def evaluate_security(entry : RouteEntry, req : Request) : Response?
       return nil if entry.security.empty?
 
@@ -367,7 +346,6 @@ module Routewig
       unauthorized_response(req, www_auth)
     end
 
-    # :nodoc:
     def __routewig_security_handlers__ : Hash(String, Proc(Request, String, Array(String), Bool))
       @routewig_security_handlers ||= {} of String => Proc(Request, String, Array(String), Bool)
     end
@@ -382,7 +360,7 @@ module Routewig
       req : Request,
       res : Response,
       http_response : HTTP::Server::Response,
-      head_request : Bool
+      head_request : Bool,
     ) : Nil
       res.write_to(http_response, default_headers, head_request: head_request)
     rescue ex : Exception
@@ -402,17 +380,14 @@ module Routewig
       false
     end
 
-    # :nodoc:
     def __routewig_controllers__ : Array(MountedController)
       @routewig_controllers ||= [] of MountedController
     end
 
-    # :nodoc:
     def __routewig_entries__ : Array(RouteEntry)
       @routewig_entries ||= [] of RouteEntry
     end
 
-    # :nodoc:
     def __routewig_rebuild_table__ : Nil
       new_table = RouteTable.new
       unresolved = [] of String
@@ -440,7 +415,6 @@ module Routewig
       controllers = __routewig_controllers__
       op_id = entry.operation_id
 
-      # 1. x-controller が明示されていれば一致するコントローラを優先
       if target_name = entry.controller_name
         controllers.each do |mc|
           if mc.name == target_name && mc.controller.__routewig_has_operation?(op_id)
@@ -449,7 +423,6 @@ module Routewig
         end
       end
 
-      # 2. tags が一致するコントローラを優先
       unless entry.tags.empty?
         controllers.each do |mc|
           if (tag = mc.tag) && entry.tags.includes?(tag) && mc.controller.__routewig_has_operation?(op_id)
@@ -458,12 +431,10 @@ module Routewig
         end
       end
 
-      # 3. マウントされたコントローラを順に検索
       controllers.each do |mc|
         return mc.controller if mc.controller.__routewig_has_operation?(op_id)
       end
 
-      # 4. ルータ自身（1クラス完結スタイル）を検索
       if self.is_a?(Controller) && self.__routewig_has_operation?(op_id)
         return self
       end

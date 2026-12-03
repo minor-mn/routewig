@@ -22,7 +22,7 @@ describe Routewig::RouteTable do
     m2.not_nil!.route.entry.operation_id.should eq("user_info")
     m2.not_nil!.params["id"].should eq("100")
 
-    # 余剰パスはマッチせず nil (404)
+    # Trailing extra segments do not match and return nil (404)
     table.match("GET", "/users/100/info/email").should be_nil
     table.match("POST", "/users").should be_nil
   end

@@ -1,11 +1,6 @@
 require "uri"
 
 module Routewig
-  # メモリ上に最適化されたルーティングテーブル。
-  #
-  # - 静的パス（パラメータ無し）は `Hash` による O(1) ルックアップ
-  # - 動的パス（`{param}` や `{name}.json` 等の部分テンプレート含む）はセグメント木で照合
-  # - セグメント分割後にパーセントデコードを行い、`%2F` が区切り文字になるのを防ぐ
   class RouteTable
     alias HandlerProc = Proc(Request, Response)
 
@@ -46,7 +41,7 @@ module Routewig
         @regex : Regex,
         @param_names : Array(String),
         @param_patterns : Hash(String, Regex),
-        @node : Node
+        @node : Node,
       )
       end
     end
@@ -82,7 +77,6 @@ module Routewig
       @static_routes.empty? && @dynamic_trees.empty?
     end
 
-    # ルートを追加する。同一メソッド・同一構造のパスが既にある場合は警告メッセージを返す。
     def add(entry : RouteEntry, handler : HandlerProc) : String?
       method = entry.method.upcase
       norm_path = self.class.normalize_path(entry.path)
@@ -263,14 +257,12 @@ module Routewig
       raw_seg = segments[index]
       decoded_seg = decode_segment(raw_seg)
 
-      # 1. 静的セグメントを最優先（デコード前とデコード後の一致を確認）
       if static_child = node.static_children[raw_seg]? || node.static_children[decoded_seg]?
         if found = search_node(static_child, segments, index + 1, params)
           return found
         end
       end
 
-      # 2. 部分テンプレートセグメント（例: `{name}.json`）を探索
       node.template_children.each do |tpl_child|
         next unless match_data = tpl_child.regex.match(decoded_seg)
 
@@ -303,7 +295,6 @@ module Routewig
         end
       end
 
-      # 3. 単一パラメータセグメント（`{id}`）を探索
       node.param_children.each do |param_child|
         if regex = param_child.pattern
           next unless regex.matches?(decoded_seg)

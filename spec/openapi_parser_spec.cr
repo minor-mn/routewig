@@ -232,14 +232,14 @@ describe Routewig::OpenApiParser do
                   properties:
                     message:
                       type: string
-                      default: 指定されたユーザーは見つかりませんでした
+                      default: User not found
           NotFoundText:
             description: not found text
             content:
               text/plain:
                 schema:
                   type: string
-                  default: 指定されたユーザーは見つかりませんでした
+                  default: User not found
           ExampleOnly:
             description: doc example only
             content:
@@ -249,7 +249,7 @@ describe Routewig::OpenApiParser do
                   properties:
                     message:
                       type: string
-                      example: ドキュメント用の例
+                      example: Documentation example
       paths:
         /users/{id}:
           get:
@@ -275,9 +275,27 @@ describe Routewig::OpenApiParser do
     routes = Routewig::OpenApiParser.parse_yaml(yaml)
     entry = routes[0]
 
-    entry.response_spec_for(404).not_nil!.default_body.should eq(%({"message":"指定されたユーザーは見つかりませんでした"}))
-    entry.response_spec_for(410).not_nil!.default_body.should eq("指定されたユーザーは見つかりませんでした")
+    entry.response_spec_for(404).not_nil!.default_body.should eq(%({"message":"User not found"}))
+    entry.response_spec_for(410).not_nil!.default_body.should eq("User not found")
     entry.response_spec_for(400).not_nil!.default_body.should be_nil
     entry.response_spec_for(500).not_nil!.default_body.should eq(%({"title":"Internal Server Error","status":500}))
+  end
+
+  it "prioritizes x-handler over operationId so alias routes can keep unique operationIds" do
+    yaml = <<-YAML
+      openapi: 3.0.3
+      paths:
+        /healthz:
+          get:
+            operationId: healthz_root
+            x-handler: healthz
+            responses:
+              "200":
+                description: OK
+    YAML
+
+    routes = Routewig::OpenApiParser.parse_yaml(yaml)
+    routes.size.should eq(1)
+    routes[0].operation_id.should eq("healthz")
   end
 end

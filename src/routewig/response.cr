@@ -2,10 +2,6 @@ require "http/server"
 require "json"
 
 module Routewig
-  # コントローラハンドラが返すレスポンスを表す構造体。
-  #
-  # ハンドラからは `{status, headers, body}` のタプルを返すだけで
-  # 自動的に `Routewig::Response` へ変換される。
   struct Response
     property status : Int32
     property headers : Hash(String, Array(String))
@@ -14,7 +10,7 @@ module Routewig
     def initialize(
       @status : Int32 = 200,
       headers : Hash(String, String) | Hash(String, Array(String)) | Hash(String, String | Array(String)) | Nil = nil,
-      @body : String = ""
+      @body : String = "",
     )
       @headers = {} of String => Array(String)
       if headers
@@ -44,8 +40,6 @@ module Routewig
       false
     end
 
-    # OpenAPI の `responses.<status>` 定義から未指定のヘッダ・Content-Type・デフォルトボディを補完する。
-    # ハンドラや `on_error` が既に設定したヘッダやボディは上書きしない。
     def apply_spec(spec : ResponseSpec) : Response
       spec.default_headers.each do |k, v|
         set_header(k, v) unless has_header?(k)
@@ -63,15 +57,11 @@ module Routewig
       raw
     end
 
-    # `{200, {id: id}}` のようなヘッダ省略タプルを `Routewig::Response` へ変換する。
     def self.from(raw : Tuple(Int32, B)) : Response forall B
       status, raw_body = raw
       new(status, nil, serialize_body(raw_body))
     end
 
-    # `{200, {"X-User" => id}, {id: id}}` のようなタプルを統一的に変換する。
-    # ヘッダは Hash / NamedTuple / JSON 文字列 / Nil をサポートし、想定外の型はコンパイルエラーとする。
-    # ボディは String はそのまま、Nil は空文字、その他の型は `to_json` でシリアライズする。
     def self.from(raw : Tuple(Int32, H, B)) : Response forall H, B
       status, raw_headers, raw_body = raw
       new(status, normalize_headers(raw_headers), serialize_body(raw_body))
@@ -159,7 +149,7 @@ module Routewig
     def write_to(
       http_response : HTTP::Server::Response,
       default_headers : Hash(String, String)? = nil,
-      head_request : Bool = false
+      head_request : Bool = false,
     ) : Nil
       http_response.status_code = @status
 
