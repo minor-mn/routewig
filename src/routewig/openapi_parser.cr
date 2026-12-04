@@ -30,6 +30,10 @@ module Routewig
     getter responses : Hash(String, ResponseSpec)
     getter security : Array(Hash(String, Array(String)))
     getter parameters : Array(ParameterSpec)
+    getter path_specs : Hash(String, ParameterSpec)
+    getter query_specs : Hash(String, ParameterSpec)
+    getter header_specs : Array(ParameterSpec)
+    getter cookie_specs : Array(ParameterSpec)
     getter request_body : RequestBodySpec?
 
     def initialize(
@@ -46,6 +50,23 @@ module Routewig
       @parameters : Array(ParameterSpec) = [] of ParameterSpec,
       @request_body : RequestBodySpec? = nil,
     )
+      @path_specs = {} of String => ParameterSpec
+      @query_specs = {} of String => ParameterSpec
+      @header_specs = [] of ParameterSpec
+      @cookie_specs = [] of ParameterSpec
+
+      @parameters.each do |spec|
+        case spec.location
+        when "path"
+          @path_specs[spec.name] = spec
+        when "query"
+          @query_specs[spec.name] = spec
+        when "header"
+          @header_specs << spec
+        when "cookie"
+          @cookie_specs << spec
+        end
+      end
     end
 
     def response_spec_for(status : Int32) : ResponseSpec?

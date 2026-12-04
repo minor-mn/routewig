@@ -107,4 +107,50 @@ describe Routewig::RouteTable do
     head_m.should_not be_nil
     head_m.not_nil!.route.entry.operation_id.should eq("get_json_file")
   end
+
+  it "normalizes lowercase methods, whitespace, and trailing slashes" do
+    table = Routewig::RouteTable.new
+    table.add(
+      Routewig::RouteEntry.new("GET", "/users/{id}/info", "user_info"),
+      ->(_req : Routewig::Request) { Routewig::Response.new(200) }
+    )
+
+    m = table.match("get", " /users/42/info/ ")
+    m.should_not be_nil
+    m.not_nil!.route.entry.operation_id.should eq("user_info")
+    m.not_nil!.params["id"].should eq("42")
+  end
+
+  it "backtracks cleanly across distinct param branches without leaking params" do
+    table = Routewig::RouteTable.new
+    table.add(
+      Routewig::RouteEntry.new("GET", "/users/{user_id}/settings", "user_settings"),
+      ->(_req : Routewig::Request) { Routewig::Response.new(200) }
+    )
+    table.add(
+      Routewig::RouteEntry.new("GET", "/users/{id}/info", "user_info"),
+      ->(_req : Routewig::Request) { Routewig::Response.new(200) }
+    )
+
+    m = table.match("GET", "/users/42/info")
+    m.should_not be_nil
+    m.not_nil!.route.entry.operation_id.should eq("user_info")
+    m.not_nil!.params.should eq({"id" => "42"})
+  end
+
+  it "rejects invalid percent-encoding and decoded control characters" do
+    table = Routewig::RouteTable.new
+    table.add(
+      Routewig::RouteEntry.new("GET", "/u/{id}", "show_user"),
+      ->(_req : Routewig::Request) { Routewig::Response.new(200) }
+    )
+
+    expect_raises(Routewig::BadRequestError) do
+      table.match("GET", "/u/%FF")
+    end
+
+    expect_raises(Routewig::BadRequestError) do
+      table.match("GET", "/u/foo%00bar")
+    end
+  end
 end

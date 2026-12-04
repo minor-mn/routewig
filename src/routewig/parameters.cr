@@ -45,6 +45,7 @@ module Routewig
     getter location : String
     getter? required : Bool
     getter schema : ParamSchema
+    getter label : String
 
     def initialize(
       @name : String,
@@ -52,6 +53,7 @@ module Routewig
       @required : Bool = false,
       @schema : ParamSchema = ParamSchema.new,
     )
+      @label = "#{@location} '#{@name}'"
     end
   end
 
@@ -74,99 +76,109 @@ module Routewig
       req : Request,
       policy : UnknownParamPolicy = UnknownParamPolicy::Allow,
     ) : Nil
-      input = {} of String => JSON::Any
+      raw_query = req.context.request.query
+      has_query = !raw_query.nil? && !raw_query.empty?
 
-      path_specs = {} of String => ParameterSpec
-      query_specs = {} of String => ParameterSpec
-      header_specs = [] of ParameterSpec
-      cookie_specs = [] of ParameterSpec
-
-      entry.parameters.each do |spec|
-        case spec.location
-        when "path"
-          path_specs[spec.name] = spec
-        when "query"
-          query_specs[spec.name] = spec
-        when "header"
-          header_specs << spec
-        when "cookie"
-          cookie_specs << spec
-        end
+      if entry.request_body.nil? && entry.parameters.empty? && req.params.empty? && !has_query
+        return
       end
+
+      input : Hash(String, JSON::Any)? = nil
 
       if body_spec = entry.request_body
         if parsed_body = parse_and_validate_body(body_spec, req, policy)
           req.__routewig_set_permitted_body__(parsed_body)
           if obj = parsed_body.as_h?
-            obj.each { |k, v| input[k] = v }
+            inp = (input ||= {} of String => JSON::Any)
+            obj.each { |k, v| inp[k] = v }
           end
         end
       end
 
-      header_specs.each do |spec|
-        if raw = req.headers[spec.name]?
-          input[spec.name] = coerce_string_value(raw, spec.schema, "header '#{spec.name}'")
-        elsif default_val = spec.schema.default_value
-          input[spec.name] = default_val
-        elsif spec.required?
-          raise BadRequestError.new("Missing required header parameter: #{spec.name}")
+      unless entry.header_specs.empty?
+        headers = req.headers
+        entry.header_specs.each do |spec|
+          if raw = headers[spec.name]?
+            (input ||= {} of String => JSON::Any)[spec.name] = coerce_string_value(raw, spec.schema, spec.label)
+          elsif default_val = spec.schema.default_value
+            (input ||= {} of String => JSON::Any)[spec.name] = default_val
+          elsif spec.required?
+            raise BadRequestError.new("Missing required header parameter: #{spec.name}")
+          end
         end
       end
 
-      cookie_specs.each do |spec|
-        if raw = req.context.request.cookies[spec.name]?.try(&.value)
-          input[spec.name] = coerce_string_value(raw, spec.schema, "cookie '#{spec.name}'")
-        elsif default_val = spec.schema.default_value
-          input[spec.name] = default_val
-        elsif spec.required?
-          raise BadRequestError.new("Missing required cookie parameter: #{spec.name}")
+      unless entry.cookie_specs.empty?
+        cookies = req.context.request.cookies
+        entry.cookie_specs.each do |spec|
+          if raw = cookies[spec.name]?.try(&.value)
+            (input ||= {} of String => JSON::Any)[spec.name] = coerce_string_value(raw, spec.schema, spec.label)
+          elsif default_val = spec.schema.default_value
+            (input ||= {} of String => JSON::Any)[spec.name] = default_val
+          elsif spec.required?
+            raise BadRequestError.new("Missing required cookie parameter: #{spec.name}")
+          end
         end
       end
 
-      query_params = req.query
-      seen_query_keys = Set(String).new
+      query_specs = entry.query_specs
+      if has_query
+        query_params = req.query
 
-      query_specs.each do |name, spec|
-        seen_query_keys << name
-        if query_params.has_key?(name)
-          if spec.schema.type == "array"
-            raw_list = query_params.fetch_all(name)
-            item_schema = spec.schema.items || ParamSchema.new(type: "string")
-            arr = raw_list.map { |v| coerce_string_value(v, item_schema, "query '#{name}'") }
-            val = JSON::Any.new(arr)
-            validate_constraints(val, spec.schema, "query '#{name}'")
-            input[name] = val
+        query_specs.each do |name, spec|
+          if query_params.has_key?(name)
+            if spec.schema.type == "array"
+              raw_list = query_params.fetch_all(name)
+              item_schema = spec.schema.items || ParamSchema.new(type: "string")
+              arr = raw_list.map { |v| coerce_string_value(v, item_schema, spec.label) }
+              val = JSON::Any.new(arr)
+              validate_constraints(val, spec.schema, spec.label)
+              (input ||= {} of String => JSON::Any)[name] = val
+            else
+              raw = query_params[name]
+              (input ||= {} of String => JSON::Any)[name] = coerce_string_value(raw, spec.schema, spec.label)
+            end
+          elsif default_val = spec.schema.default_value
+            (input ||= {} of String => JSON::Any)[name] = default_val
+          elsif spec.required?
+            raise BadRequestError.new("Missing required query parameter: #{name}")
+          end
+        end
+
+        query_params.each do |k, v|
+          next if query_specs.has_key?(k)
+          case policy
+          when UnknownParamPolicy::Reject
+            raise BadRequestError.new("Unknown query parameter: #{k}")
+          when UnknownParamPolicy::Strip
+          when UnknownParamPolicy::Allow
+            inp = (input ||= {} of String => JSON::Any)
+            inp[k] = JSON::Any.new(v) unless inp.has_key?(k)
+          end
+        end
+      elsif !query_specs.empty?
+        query_specs.each do |name, spec|
+          if default_val = spec.schema.default_value
+            (input ||= {} of String => JSON::Any)[name] = default_val
+          elsif spec.required?
+            raise BadRequestError.new("Missing required query parameter: #{name}")
+          end
+        end
+      end
+
+      unless req.params.empty?
+        path_specs = entry.path_specs
+        inp = (input ||= {} of String => JSON::Any)
+        req.params.each do |name, raw|
+          if spec = path_specs[name]?
+            inp[name] = coerce_string_value(raw, spec.schema, spec.label)
           else
-            raw = query_params[name]
-            input[name] = coerce_string_value(raw, spec.schema, "query '#{name}'")
+            inp[name] = JSON::Any.new(raw)
           end
-        elsif default_val = spec.schema.default_value
-          input[name] = default_val
-        elsif spec.required?
-          raise BadRequestError.new("Missing required query parameter: #{name}")
         end
       end
 
-      query_params.each do |k, v|
-        next if seen_query_keys.includes?(k)
-        case policy
-        when UnknownParamPolicy::Reject
-          raise BadRequestError.new("Unknown query parameter: #{k}")
-        when UnknownParamPolicy::Strip
-        when UnknownParamPolicy::Allow
-          input[k] = JSON::Any.new(v) unless input.has_key?(k)
-        end
-      end
-
-      req.params.each do |name, raw|
-        if spec = path_specs[name]?
-          input[name] = coerce_string_value(raw, spec.schema, "path '#{name}'")
-        else
-          input[name] = JSON::Any.new(raw)
-        end
-      end
-
-      req.__routewig_set_input__(input)
+      req.__routewig_set_input__(input) if input
     end
 
     private def self.parse_and_validate_body(

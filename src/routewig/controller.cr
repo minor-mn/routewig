@@ -73,6 +73,30 @@ module Routewig
           end
         end
 
+        def __routewig_handler_for__(op_id : String) : ::Routewig::RouteTable::HandlerProc?
+          normalized = op_id.gsub('-', '_').underscore
+          case normalized
+          \{% for item in candidates %}
+          when \{% for k, idx in item[:op_keys] %}\{% if idx > 0 %}, \{% end %}\{{ k }}\{% end %}
+            \{% if item[:arg_count] == 0 %}
+              ->(_req : ::Routewig::Request) : ::Routewig::Response {
+                ::Routewig::Response.from(\{{ item[:method_name].id }})
+              }
+            \{% else %}
+              ->(req : ::Routewig::Request) : ::Routewig::Response {
+                ::Routewig::Response.from(\{{ item[:method_name].id }}(req))
+              }
+            \{% end %}
+          \{% end %}
+          else
+            \{% if has_parent_ctrl %}
+              super
+            \{% else %}
+              nil
+            \{% end %}
+          end
+        end
+
         def __routewig_dispatch__(op_id : String, req : ::Routewig::Request) : ::Routewig::Response?
           normalized = op_id.gsub('-', '_').underscore
           case normalized

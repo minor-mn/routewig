@@ -47,13 +47,13 @@ module Routewig
     end
 
     private class Node
-      getter static_children : Hash(String, Node)
+      getter static_children : Hash(Bytes, Node)
       getter template_children : Array(TemplateChild)
       getter param_children : Array(ParamChild)
       property route : BoundRoute?
 
       def initialize
-        @static_children = {} of String => Node
+        @static_children = {} of Bytes => Node
         @template_children = [] of TemplateChild
         @param_children = [] of ParamChild
         @route = nil
@@ -78,7 +78,7 @@ module Routewig
     end
 
     def add(entry : RouteEntry, handler : HandlerProc) : String?
-      method = entry.method.upcase
+      method = normalize_method(entry.method)
       norm_path = self.class.normalize_path(entry.path)
       bound = BoundRoute.new(entry, handler)
 
@@ -120,7 +120,7 @@ module Routewig
             current = child_node
           end
         else
-          current = (current.static_children[seg] ||= Node.new)
+          current = (current.static_children[seg.to_slice] ||= Node.new)
         end
       end
 
@@ -130,22 +130,31 @@ module Routewig
     end
 
     def match(method : String, path : String) : MatchResult?
-      upper_method = method.upcase
-      if result = match_exact_method(upper_method, path)
+      upper_method = normalize_method(method)
+      norm_path = self.class.normalize_path(path)
+      has_percent = validate_raw_path!(norm_path)
+
+      if result = match_normalized(upper_method, norm_path, has_percent)
         return result
       end
 
       if upper_method == "HEAD"
-        return match_exact_method("GET", path)
+        return match_normalized("GET", norm_path, has_percent)
       end
 
       nil
     end
 
-    private def match_exact_method(method : String, path : String) : MatchResult?
-      norm_path = self.class.normalize_path(path)
-      validate_raw_path!(norm_path)
+    private def normalize_method(method : String) : String
+      case method
+      when "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"
+        method
+      else
+        method.upcase
+      end
+    end
 
+    private def match_normalized(method : String, norm_path : String, has_percent : Bool) : MatchResult?
       if bucket = @static_routes[method]?
         if bound = bucket[norm_path]?
           return MatchResult.new(bound, {} of String => String)
@@ -154,28 +163,56 @@ module Routewig
 
       root = @dynamic_trees[method]?
       return nil unless root
+      return nil if norm_path.bytesize <= 1 # "/" is always a static route
 
-      segments = split_segments(norm_path)
-      params = {} of String => String
-      if bound = search_node(root, segments, 0, params)
-        return MatchResult.new(bound, params)
+      path_bytes = norm_path.to_slice
+      matched_route, matched_params = search_node(root, path_bytes, 1, has_percent)
+      if matched_route
+        return MatchResult.new(matched_route, matched_params || {} of String => String)
       end
 
       nil
     end
 
-    private def validate_raw_path!(norm_path : String) : Nil
-      unless norm_path.valid_encoding?
+    # Validates UTF-8 and rejects control characters in a single pass.
+    # Returns true if the path contains any '%' byte.
+    private def validate_raw_path!(norm_path : String) : Bool
+      has_percent = false
+      has_non_ascii = false
+      slice = norm_path.to_slice
+      i = 0
+      len = slice.size
+      while i < len
+        b = slice.unsafe_fetch(i)
+        if b < 0x20_u8 || b == 0x7F_u8
+          raise BadRequestError.new("Control character is not allowed in path")
+        elsif b == 0x25_u8 # '%'
+          has_percent = true
+        elsif b >= 0x80_u8
+          has_non_ascii = true
+        end
+        i += 1
+      end
+
+      if has_non_ascii && !norm_path.valid_encoding?
         raise BadRequestError.new("Invalid UTF-8 sequence in path")
       end
-      norm_path.each_byte do |b|
-        if b < 0x20 || b == 0x7F
-          raise BadRequestError.new("Control character is not allowed in path")
-        end
-      end
+
+      has_percent
     end
 
     def self.normalize_path(path : String) : String
+      size = path.bytesize
+      if size == 1 && path.byte_at(0) == 0x2f_u8 # "/"
+        return path
+      end
+      if size > 1 && path.byte_at(0) == 0x2f_u8
+        last = path.byte_at(size - 1)
+        if last != 0x2f_u8 && last > 0x20_u8 && last < 0x7f_u8
+          return path
+        end
+      end
+
       trimmed = path.strip
       return "/" if trimmed.empty? || trimmed == "/"
       trimmed = "/#{trimmed}" unless trimmed.starts_with?("/")
@@ -186,6 +223,26 @@ module Routewig
     private def split_segments(norm_path : String) : Array(String)
       return [] of String if norm_path == "/"
       norm_path[1..].split('/')
+    end
+
+    private def slice_has_percent?(slice : Bytes) : Bool
+      i = 0
+      len = slice.size
+      while i < len
+        return true if slice.unsafe_fetch(i) == 0x25_u8
+        i += 1
+      end
+      false
+    end
+
+    private def find_slash(path_bytes : Bytes, start_pos : Int32) : Int32
+      i = start_pos
+      len = path_bytes.size
+      while i < len
+        return i if path_bytes.unsafe_fetch(i) == 0x2f_u8
+        i += 1
+      end
+      -1
     end
 
     private def decode_segment(seg : String) : String
@@ -249,73 +306,90 @@ module Routewig
       {Regex.new(pattern_io.to_s), names}
     end
 
-    private def search_node(node : Node, segments : Array(String), index : Int32, params : Hash(String, String)) : BoundRoute?
-      if index == segments.size
-        return node.route
+    private def search_node(
+      node : Node,
+      path_bytes : Bytes,
+      pos : Int32,
+      has_percent : Bool,
+    ) : Tuple(BoundRoute?, Hash(String, String)?)
+      if pos > path_bytes.size
+        return {node.route, nil}
       end
 
-      raw_seg = segments[index]
-      decoded_seg = decode_segment(raw_seg)
+      slash_idx = find_slash(path_bytes, pos)
+      if slash_idx >= 0
+        seg_slice = path_bytes[pos, slash_idx - pos]
+        next_pos = slash_idx + 1
+      else
+        seg_slice = path_bytes[pos, path_bytes.size - pos]
+        next_pos = path_bytes.size + 1
+      end
 
-      if static_child = node.static_children[raw_seg]? || node.static_children[decoded_seg]?
-        if found = search_node(static_child, segments, index + 1, params)
-          return found
+      decoded_str : String? = nil
+      if has_percent && slice_has_percent?(seg_slice)
+        decoded_str = decode_segment(String.new(seg_slice))
+      end
+
+      unless node.static_children.empty?
+        static_child = node.static_children[seg_slice]?
+        if static_child.nil? && decoded_str
+          static_child = node.static_children[decoded_str.to_slice]?
+        end
+        if static_child
+          found_route, found_params = search_node(static_child, path_bytes, next_pos, has_percent)
+          return {found_route, found_params} if found_route
         end
       end
 
-      node.template_children.each do |tpl_child|
-        next unless match_data = tpl_child.regex.match(decoded_seg)
+      unless node.template_children.empty?
+        seg_str = decoded_str || String.new(seg_slice)
+        node.template_children.each do |tpl_child|
+          next unless match_data = tpl_child.regex.match(seg_str)
 
-        captured_ok = true
-        saved = {} of String => String?
-        tpl_child.param_names.each_with_index do |name, i|
-          val = match_data[i + 1]
-          if regex = tpl_child.param_patterns[name]?
-            unless regex.matches?(val)
-              captured_ok = false
-              break
+          captured_ok = true
+          tpl_child.param_names.each_with_index do |name, i|
+            if regex = tpl_child.param_patterns[name]?
+              unless regex.matches?(match_data[i + 1])
+                captured_ok = false
+                break
+              end
             end
           end
-          saved[name] = params[name]?
-          params[name] = val
-        end
 
-        if captured_ok
-          if found = search_node(tpl_child.node, segments, index + 1, params)
-            return found
-          end
-        end
-
-        saved.each do |k, prev_val|
-          if prev_val
-            params[k] = prev_val
-          else
-            params.delete(k)
+          if captured_ok
+            found_route, found_params = search_node(tpl_child.node, path_bytes, next_pos, has_percent)
+            if found_route
+              params = found_params || {} of String => String
+              tpl_child.param_names.each_with_index do |name, i|
+                params[name] = match_data[i + 1] unless params.has_key?(name)
+              end
+              return {found_route, params}
+            end
           end
         end
       end
 
-      node.param_children.each do |param_child|
-        if regex = param_child.pattern
-          next unless regex.matches?(decoded_seg)
-        end
+      unless node.param_children.empty?
+        seg_str_cache : String? = decoded_str
+        node.param_children.each do |param_child|
+          if regex = param_child.pattern
+            seg_str_cache ||= String.new(seg_slice)
+            next unless regex.matches?(seg_str_cache)
+          end
 
-        prev_had = params.has_key?(param_child.name)
-        prev_val = params[param_child.name]?
-        params[param_child.name] = decoded_seg
-
-        if found = search_node(param_child.node, segments, index + 1, params)
-          return found
-        end
-
-        if prev_had && prev_val
-          params[param_child.name] = prev_val
-        else
-          params.delete(param_child.name)
+          found_route, found_params = search_node(param_child.node, path_bytes, next_pos, has_percent)
+          if found_route
+            params = found_params || {} of String => String
+            unless params.has_key?(param_child.name)
+              seg_str_cache ||= String.new(seg_slice)
+              params[param_child.name] = seg_str_cache
+            end
+            return {found_route, params}
+          end
         end
       end
 
-      nil
+      {nil, nil}
     end
   end
 end

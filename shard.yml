@@ -1,8 +1,8 @@
 name: routewig
-version: 0.0.4
+version: 0.0.5
 
 authors:
-  - lightningdaisy
+  - Dr.Nitrovic
 
 description: |
   A lightweight, zero-dependency OpenAPI-driven Web API router and controller framework for Crystal.

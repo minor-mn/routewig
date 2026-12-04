@@ -31,6 +31,8 @@ module Routewig
     @routewig_security_handlers : Hash(String, Proc(Request, String, Array(String), Bool))?
     @routewig_default_responses : Hash(String, ResponseSpec)?
     @routewig_unknown_param_policy : UnknownParamPolicy?
+    @routewig_trusted_proxies : Array(TrustedProxy)?
+    @routewig_trusted_proxies_set : Bool?
 
     def route_table : RouteTable
       @routewig_table ||= RouteTable.new
@@ -119,6 +121,34 @@ module Routewig
       @routewig_max_body_size = value
     end
 
+    def trusted_proxies : Array(String)
+      if proxies = effective_trusted_proxies
+        proxies.map(&.raw)
+      else
+        [] of String
+      end
+    end
+
+    def trusted_proxies=(proxies : Enumerable(String)) : Array(String)
+      parsed = [] of TrustedProxy
+      proxies.each do |spec|
+        tp = TrustedProxy.parse?(spec)
+        raise ArgumentError.new("Invalid trusted proxy IP or CIDR: #{spec}") unless tp
+        parsed << tp
+      end
+      @routewig_trusted_proxies_set = true
+      @routewig_trusted_proxies = parsed.empty? ? nil : parsed
+      parsed.map(&.raw)
+    end
+
+    private def effective_trusted_proxies : Array(TrustedProxy)?
+      if @routewig_trusted_proxies_set
+        @routewig_trusted_proxies
+      else
+        TrustedProxy::DEFAULT_LOCAL
+      end
+    end
+
     def load_openapi_file(path : String, base_path : String = "", strict : Bool = false) : self
       result = OpenApiParser.parse_file_with_warnings(path, base_path, strict)
       @routewig_entries = result.routes
@@ -187,13 +217,12 @@ module Routewig
     def call(context : HTTP::Server::Context) : Nil
       req_method = context.request.method
       req_path = context.request.path
-      is_head = req_method.upcase == "HEAD"
-
-      base_req = Request.new(context, max_body_size: max_body_size)
+      is_head = req_method == "HEAD" || req_method.compare("HEAD", case_insensitive: true) == 0
 
       matched = begin
         route_table.match(req_method, req_path)
       rescue ex : Exception
+        base_req = Request.new(context, max_body_size: max_body_size, trusted_proxies: effective_trusted_proxies)
         res = safe_after_dispatch(base_req, on_error(base_req, ex))
         safe_write_response(base_req, res, context.response, is_head)
         return
@@ -204,6 +233,7 @@ module Routewig
           call_next(context)
           return
         end
+        base_req = Request.new(context, max_body_size: max_body_size, trusted_proxies: effective_trusted_proxies)
         base_req.wrap_body_io!
         res = begin
           if (limit = max_body_size) && cl_exceeded?(context.request.headers, limit)
@@ -222,7 +252,7 @@ module Routewig
 
       entry = matched.route.entry
       effective_limit = entry.has_max_body_size? ? entry.max_body_size : max_body_size
-      req = Request.new(context, matched.params, entry, max_body_size: effective_limit)
+      req = Request.new(context, matched.params, entry, max_body_size: effective_limit, trusted_proxies: effective_trusted_proxies)
 
       if effective_limit && cl_exceeded?(context.request.headers, effective_limit)
         res = payload_too_large_response(req)
@@ -256,8 +286,15 @@ module Routewig
     end
 
     private def resolve_response_spec(entry : RouteEntry?, status : Int32) : ResponseSpec?
-      entry.try(&.response_spec_for(status)) ||
-        OpenApiParser.lookup_response_spec(default_responses, status)
+      if entry && !entry.responses.empty?
+        if found = entry.response_spec_for(status)
+          return found
+        end
+      end
+      if defaults = @routewig_default_responses
+        return OpenApiParser.lookup_response_spec(defaults, status) unless defaults.empty?
+      end
+      nil
     end
 
     private def apply_response_spec(entry : RouteEntry?, res : Response) : Response
@@ -362,12 +399,16 @@ module Routewig
       http_response : HTTP::Server::Response,
       head_request : Bool,
     ) : Nil
-      res.write_to(http_response, default_headers, head_request: head_request)
+      defaults = @routewig_default_headers
+      defaults = nil if defaults && defaults.empty?
+      res.write_to(http_response, defaults, head_request: head_request)
     rescue ex : Exception
       unless http_response.wrote_headers?
         http_response.headers.clear
         fallback = on_error(req, ex)
-        fallback.write_to(http_response, default_headers, head_request: head_request)
+        defaults = @routewig_default_headers
+        defaults = nil if defaults && defaults.empty?
+        fallback.write_to(http_response, defaults, head_request: head_request)
       end
     end
 
@@ -394,11 +435,7 @@ module Routewig
       warnings = openapi_warnings
 
       __routewig_entries__.each do |entry|
-        if target = resolve_controller_for(entry)
-          op_id = entry.operation_id
-          handler = ->(req : Request) {
-            target.__routewig_dispatch__(op_id, req) || not_found_response(req)
-          }
+        if (target = resolve_controller_for(entry)) && (handler = target.__routewig_handler_for__(entry.operation_id))
           if warn = new_table.add(entry, handler)
             warnings << warn
           end
