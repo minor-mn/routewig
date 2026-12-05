@@ -23,9 +23,21 @@ class SingleClassApi
           get:
             operationId: healthz
         /items/{id}:
+          parameters:
+            - name: id
+              in: path
+              required: true
+              schema:
+                type: string
           get:
             operationId: get-item
         /users/{id}:
+          parameters:
+            - name: id
+              in: path
+              required: true
+              schema:
+                type: string
           get:
             operationId: getUser
         /unimplemented:
@@ -102,6 +114,12 @@ class SplitAppRouter
           get:
             operationId: listUsers
         /users/{id}/info:
+          parameters:
+            - name: id
+              in: path
+              required: true
+              schema:
+                type: string
           get:
             operationId: fetchUserInfo
         /broken-header:
@@ -113,20 +131,40 @@ class SplitAppRouter
         /upload:
           post:
             operationId: upload
+            requestBody:
+              required: true
+              content:
+                text/plain: {}
         /upload-raw:
           post:
             operationId: uploadRaw
+            requestBody:
+              required: true
+              content:
+                text/plain: {}
         /upload-large:
           post:
             operationId: uploadLarge
             x-max-body-size: 64
+            requestBody:
+              required: true
+              content:
+                text/plain: {}
         /upload-unlimited:
           post:
             operationId: uploadUnlimited
             x-max-body-size: unlimited
+            requestBody:
+              required: true
+              content:
+                text/plain: {}
         /upload-swallow:
           post:
             operationId: uploadSwallow
+            requestBody:
+              required: true
+              content:
+                text/plain: {}
         /re/{code}:
           parameters:
             - name: code
@@ -138,6 +176,12 @@ class SplitAppRouter
           get:
             operationId: regexRoute
         /int/{id}:
+          parameters:
+            - name: id
+              in: path
+              required: true
+              schema:
+                type: string
           get:
             operationId: intRoute
         /bad-response-header:
@@ -176,20 +220,19 @@ class SplitAppRouter
   end
 
   def upload(req : Routewig::Request)
-    {200, "{}", req.body}
+    {200, "{}", String.new(req.file.body)}
   end
 
   def upload_raw(req : Routewig::Request)
-    raw = req.context.request.body.try(&.gets_to_end) || ""
-    {200, "{}", raw}
+    {200, "{}", String.new(req.file.body)}
   end
 
   def upload_large(req : Routewig::Request)
-    {200, "{}", req.body}
+    {200, "{}", String.new(req.file.body)}
   end
 
   def upload_unlimited(req : Routewig::Request)
-    {200, "{}", req.body}
+    {200, "{}", String.new(req.file.body)}
   end
 
   def upload_swallow(req : Routewig::Request)
@@ -292,6 +335,7 @@ describe Routewig do
     body.should eq(%({"error":"unauthorized"}))
 
     auth_headers = HTTP::Headers{"Authorization" => "Bearer token"}
+    upload_headers = HTTP::Headers{"Authorization" => "Bearer token", "Content-Type" => "text/plain"}
 
     # Exceptions still apply on_error, after_dispatch, and default_headers
     status, headers, body = dispatch_http(app, "GET", "/api/boom", headers: auth_headers)
@@ -301,32 +345,32 @@ describe Routewig do
     body.should eq(%({"error":"internal_server_error"}))
 
     # Exceeding body limit returns 413 (via req.body, direct context.request.body read, and Content-Length pre-check)
-    status, _, body = dispatch_http(app, "POST", "/api/upload", body: "0123456789abcdef_too_long", headers: auth_headers)
+    status, _, body = dispatch_http(app, "POST", "/api/upload", body: "0123456789abcdef_too_long", headers: upload_headers)
     status.should eq(413)
     body.should eq(%({"error":"payload_too_large"}))
 
-    status, _, body = dispatch_http(app, "POST", "/api/upload-raw", body: "0123456789abcdef_too_long", headers: auth_headers)
+    status, _, body = dispatch_http(app, "POST", "/api/upload-raw", body: "0123456789abcdef_too_long", headers: upload_headers)
     status.should eq(413)
     body.should eq(%({"error":"payload_too_large"}))
 
-    cl_headers = HTTP::Headers{"Authorization" => "Bearer token", "Content-Length" => "9999"}
+    cl_headers = HTTP::Headers{"Authorization" => "Bearer token", "Content-Type" => "text/plain", "Content-Length" => "9999"}
     status, _, _ = dispatch_http(app, "POST", "/api/upload", body: "small", headers: cl_headers)
     status.should eq(413)
 
     # x-max-body-size can relax or remove the limit per route
     large_body = "a" * 32
-    status, _, body = dispatch_http(app, "POST", "/api/upload-large", body: large_body, headers: auth_headers)
+    status, _, body = dispatch_http(app, "POST", "/api/upload-large", body: large_body, headers: upload_headers)
     status.should eq(200)
     body.should eq(large_body)
 
     huge_body = "b" * 128
-    status, _, body = dispatch_http(app, "POST", "/api/upload-unlimited", body: huge_body, headers: auth_headers)
+    status, _, body = dispatch_http(app, "POST", "/api/upload-unlimited", body: huge_body, headers: upload_headers)
     status.should eq(200)
     body.should eq(huge_body)
 
     # Setting max_body_size to nil removes the limit router-wide
     app.max_body_size = nil
-    status, _, body = dispatch_http(app, "POST", "/api/upload", body: huge_body, headers: auth_headers)
+    status, _, body = dispatch_http(app, "POST", "/api/upload", body: huge_body, headers: upload_headers)
     status.should eq(200)
     body.should eq(huge_body)
 
@@ -350,7 +394,7 @@ describe Routewig do
     body.should eq(%({"error":"bad_request"}))
 
     # 3. Swallowing PayloadTooLargeError inside a handler still results in 413
-    status, _, body = dispatch_http(app, "POST", "/api/upload-swallow", body: "0123456789abcdef_too_long")
+    status, _, body = dispatch_http(app, "POST", "/api/upload-swallow", body: "0123456789abcdef_too_long", headers: HTTP::Headers{"Content-Type" => "text/plain"})
     status.should eq(413)
     body.should eq(%({"error":"payload_too_large"}))
 
@@ -554,60 +598,41 @@ describe Routewig do
     status.should eq(401)
   end
 
-  it "parses, validates, and filters OpenAPI parameters and requestBody with UnknownParamPolicy (Allow / Strip / Reject)" do
+  it "parses, validates, and rejects unknown OpenAPI parameters and requestBody fields by default" do
     app = ParamValidationDemoApp.new
+    json_headers = HTTP::Headers{"Content-Type" => "application/json"}
 
-    # 1. Valid path/query/body with default completion and path-param protection
+    # 1. Valid path/query/body with default completion and zero-value normalization
     status, _, body = dispatch_http(
       app,
       "POST",
-      "/items/42?verbose=true&extra_q=hi",
-      body: %({"id":999,"title":"hello","count":3,"extra_b":"keep"}),
-      headers: HTTP::Headers{"Content-Type" => "application/json"}
+      "/items/42?verbose=true",
+      body: %({"title":"hello","count":3}),
+      headers: json_headers
     )
     status.should eq(200)
     parsed = JSON.parse(body)
-    parsed["id"].as_i.should eq(42) # path param is not overwritten by body
+    parsed["id"].as_i.should eq(42)
     parsed["page"].as_i.should eq(1) # default value from OpenAPI
     parsed["verbose"].as_bool.should be_true
     parsed["title"].as_s.should eq("hello")
     parsed["count"].as_i.should eq(3)
-    parsed["keys"].as_a.map(&.as_s).should contain("extra_q")
-    parsed["keys"].as_a.map(&.as_s).should contain("extra_b")
 
     # 2. Invalid path type / query constraint / missing required body field -> 400
-    dispatch_http(app, "POST", "/items/not-an-int", body: %({"title":"hello"})).first.should eq(400)
-    dispatch_http(app, "POST", "/items/42?page=0", body: %({"title":"hello"})).first.should eq(400)
-    dispatch_http(app, "POST", "/items/42?order=random", body: %({"title":"hello"})).first.should eq(400)
-    dispatch_http(app, "POST", "/items/42", body: %({"count":3})).first.should eq(400) # missing required title
-    dispatch_http(app, "POST", "/items/42", body: %({"title":"hello","count":"bad"})).first.should eq(400)
+    dispatch_http(app, "POST", "/items/not-an-int", body: %({"title":"hello"}), headers: json_headers).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42?page=0", body: %({"title":"hello"}), headers: json_headers).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42?order=random", body: %({"title":"hello"}), headers: json_headers).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42", body: %({"count":3}), headers: json_headers).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42", body: %({"title":"hello","count":"bad"}), headers: json_headers).first.should eq(400)
 
-    # 3. Strip policy (Rails Strong Parameters style) drops unknown query & body fields
-    app.unknown_param_policy = Routewig::UnknownParamPolicy::Strip
-    status, _, body = dispatch_http(
-      app,
-      "POST",
-      "/items/42?page=2&extra_q=dropme",
-      body: %({"title":"hello","extra_b":"dropme"})
-    )
-    status.should eq(200)
-    parsed = JSON.parse(body)
-    parsed["page"].as_i.should eq(2)
-    keys = parsed["keys"].as_a.map(&.as_s)
-    keys.should_not contain("extra_q")
-    keys.should_not contain("extra_b")
-    parsed["body_keys"].as_a.map(&.as_s).should eq(["title"])
+    # 3. Unknown query or body fields are rejected with 400
+    dispatch_http(app, "POST", "/items/42?extra_q=nope", body: %({"title":"hello"}), headers: json_headers).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42", body: %({"title":"hello","extra_b":"nope"}), headers: json_headers).first.should eq(400)
+    dispatch_http(app, "POST", "/items/42?page=2", body: %({"title":"hello"}), headers: json_headers).first.should eq(200)
 
-    # 4. Reject policy rejects unknown query or body fields with 400
-    app.unknown_param_policy = Routewig::UnknownParamPolicy::Reject
-    dispatch_http(app, "POST", "/items/42?extra_q=nope", body: %({"title":"hello"})).first.should eq(400)
-    dispatch_http(app, "POST", "/items/42", body: %({"title":"hello","extra_b":"nope"})).first.should eq(400)
-    dispatch_http(app, "POST", "/items/42?page=2", body: %({"title":"hello"})).first.should eq(200)
-
-    # 5. Per-schema `additionalProperties: false` rejects unknown body fields even under Allow policy
-    app.unknown_param_policy = Routewig::UnknownParamPolicy::Allow
-    dispatch_http(app, "POST", "/strict", body: %({"name":"ok","extra":1})).first.should eq(400)
-    status, _, body = dispatch_http(app, "POST", "/strict", body: %({"name":"ok"}))
+    # 4. Per-schema `additionalProperties: false` rejects unknown body fields
+    dispatch_http(app, "POST", "/strict", body: %({"name":"ok","extra":1}), headers: json_headers).first.should eq(400)
+    status, _, body = dispatch_http(app, "POST", "/strict", body: %({"name":"ok"}), headers: json_headers)
     status.should eq(200)
     JSON.parse(body)["name"].as_s.should eq("ok")
   end
@@ -879,6 +904,12 @@ class OpenApiResponseHeaderApp
                     schema:
                       type: string
         /echo/{id}:
+          parameters:
+            - name: id
+              in: path
+              required: true
+              schema:
+                type: string
           get:
             operationId: echo
             responses:

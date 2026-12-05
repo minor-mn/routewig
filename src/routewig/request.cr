@@ -155,6 +155,8 @@ module Routewig
     getter permitted_body : JSON::Any?
 
     @input : Hash(String, JSON::Any)?
+    @files : Hash(String, Array(UploadedFile))?
+    @body_file : UploadedFile?
     @body_cache : String?
     @auth_box : AuthBox?
     @trusted_proxies : Array(TrustedProxy)?
@@ -178,6 +180,60 @@ module Routewig
 
     def __routewig_set_permitted_body__(body : JSON::Any) : Nil
       @permitted_body = body
+    end
+
+    def __routewig_set_files__(files : Hash(String, Array(UploadedFile))) : Nil
+      @files = files
+    end
+
+    def __routewig_set_body_file__(file : UploadedFile) : Nil
+      @body_file = file
+    end
+
+    def file?(name : String? = nil) : UploadedFile?
+      if name
+        if f = @files
+          return f[name]?.try(&.first?)
+        end
+        return nil
+      end
+
+      if bf = @body_file
+        return bf
+      end
+
+      if f = @files
+        f.each_value do |list|
+          return list.first unless list.empty?
+        end
+      end
+
+      nil
+    end
+
+    def file(name : String? = nil) : UploadedFile
+      file?(name) || raise BadRequestError.new(name ? "Missing file parameter: #{name}" : "Missing uploaded file")
+    end
+
+    def files(name : String? = nil) : Array(UploadedFile)
+      if name
+        if f = @files
+          return f[name]? || [] of UploadedFile
+        end
+        return [] of UploadedFile
+      end
+
+      if bf = @body_file
+        return [bf]
+      end
+
+      if f = @files
+        result = [] of UploadedFile
+        f.each_value { |list| result.concat(list) }
+        return result
+      end
+
+      [] of UploadedFile
     end
 
     def str?(key : String) : String?

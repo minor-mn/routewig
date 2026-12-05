@@ -30,20 +30,11 @@ module Routewig
     @routewig_security_schemes : Hash(String, SecurityScheme)?
     @routewig_security_handlers : Hash(String, Proc(Request, String, Array(String), Bool))?
     @routewig_default_responses : Hash(String, ResponseSpec)?
-    @routewig_unknown_param_policy : UnknownParamPolicy?
     @routewig_trusted_proxies : Array(TrustedProxy)?
     @routewig_trusted_proxies_set : Bool?
 
     def route_table : RouteTable
       @routewig_table ||= RouteTable.new
-    end
-
-    def unknown_param_policy : UnknownParamPolicy
-      @routewig_unknown_param_policy || UnknownParamPolicy::Allow
-    end
-
-    def unknown_param_policy=(policy : UnknownParamPolicy) : UnknownParamPolicy
-      @routewig_unknown_param_policy = policy
     end
 
     def default_headers : Hash(String, String)
@@ -149,8 +140,8 @@ module Routewig
       end
     end
 
-    def load_openapi_file(path : String, base_path : String = "", strict : Bool = false) : self
-      result = OpenApiParser.parse_file_with_warnings(path, base_path, strict)
+    def load_openapi_file(path : String, base_path : String = "") : self
+      result = OpenApiParser.parse_file_with_warnings(path, base_path)
       @routewig_entries = result.routes
       @routewig_warnings = result.warnings.dup
       @routewig_security_schemes = result.security_schemes
@@ -159,8 +150,8 @@ module Routewig
       self
     end
 
-    def load_openapi_yaml(yaml : String, base_path : String = "", strict : Bool = false) : self
-      result = OpenApiParser.parse_yaml_with_warnings(yaml, base_path, strict)
+    def load_openapi_yaml(yaml : String, base_path : String = "") : self
+      result = OpenApiParser.parse_yaml_with_warnings(yaml, base_path)
       @routewig_entries = result.routes
       @routewig_warnings = result.warnings.dup
       @routewig_security_schemes = result.security_schemes
@@ -268,7 +259,7 @@ module Routewig
         if auth_err = evaluate_security(entry, req)
           auth_err
         else
-          ParamValidator.parse_and_validate(entry, req, unknown_param_policy)
+          ParamValidator.parse_and_validate(entry, req)
           if early = before_dispatch(req)
             Response.from(early)
           else

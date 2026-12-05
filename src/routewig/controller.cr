@@ -32,24 +32,46 @@ module Routewig
                             !m_name.ends_with?("!")
 
              if is_candidate
-               has_request_type = false
-               if m.args.size == 1
-                 arg_type = m.args[0].restriction
-                 if !arg_type.is_a?(Nop)
-                   type_str = arg_type.stringify
-                   has_request_type = (type_str == "Routewig::Request" || type_str == "::Routewig::Request" || type_str == "Request")
+               dispatch_mode = nil
+               params_type = nil
+
+               if m.args.size == 0
+                 dispatch_mode = :no_args if op_ann != nil
+               elsif m.args.size == 1
+                 arg0_type = m.args[0].restriction
+                 if !arg0_type.is_a?(Nop)
+                   type_str = arg0_type.stringify
+                   if type_str == "Routewig::Request" || type_str == "::Routewig::Request" || type_str == "Request"
+                     dispatch_mode = :req_only
+                   elsif (resolved = arg0_type.resolve?) && (resolved < ::Routewig::TypedParams)
+                     dispatch_mode = :params_only
+                     params_type = resolved
+                   elsif op_ann != nil
+                     dispatch_mode = :req_only
+                   end
+                 elsif op_ann != nil
+                   dispatch_mode = :req_only
+                 end
+               elsif m.args.size == 2
+                 arg0_type = m.args[0].restriction
+                 arg1_type = m.args[1].restriction
+                 if !arg0_type.is_a?(Nop) && !arg1_type.is_a?(Nop)
+                   t0_str = arg0_type.stringify
+                   is_req0 = (t0_str == "Routewig::Request" || t0_str == "::Routewig::Request" || t0_str == "Request")
+                   if is_req0 && (resolved1 = arg1_type.resolve?) && (resolved1 < ::Routewig::TypedParams)
+                     dispatch_mode = :req_and_params
+                     params_type = resolved1
+                   end
                  end
                end
 
-               is_valid = has_request_type || (op_ann != nil && (m.args.size == 0 || m.args.size == 1))
-
-               if is_valid
+               if dispatch_mode != nil
                  keys = [m_name.gsub(/-/, "_").underscore]
                  if op_ann && (custom_id = op_ann[0])
                    raw_id = custom_id.is_a?(StringLiteral) ? custom_id : custom_id.stringify
                    keys << raw_id.gsub(/-/, "_").underscore
                  end
-                 candidates << {method_name: m_name, op_keys: keys.uniq, arg_count: m.args.size}
+                 candidates << {method_name: m_name, op_keys: keys.uniq, mode: dispatch_mode, params_type: params_type}
                end
              end
            end
@@ -78,13 +100,21 @@ module Routewig
           case normalized
           \{% for item in candidates %}
           when \{% for k, idx in item[:op_keys] %}\{% if idx > 0 %}, \{% end %}\{{ k }}\{% end %}
-            \{% if item[:arg_count] == 0 %}
+            \{% if item[:mode] == :no_args %}
               ->(_req : ::Routewig::Request) : ::Routewig::Response {
                 ::Routewig::Response.from(\{{ item[:method_name].id }})
               }
-            \{% else %}
+            \{% elsif item[:mode] == :req_only %}
               ->(req : ::Routewig::Request) : ::Routewig::Response {
                 ::Routewig::Response.from(\{{ item[:method_name].id }}(req))
+              }
+            \{% elsif item[:mode] == :params_only %}
+              ->(req : ::Routewig::Request) : ::Routewig::Response {
+                ::Routewig::Response.from(\{{ item[:method_name].id }}(\{{ item[:params_type] }}.from_request(req)))
+              }
+            \{% elsif item[:mode] == :req_and_params %}
+              ->(req : ::Routewig::Request) : ::Routewig::Response {
+                ::Routewig::Response.from(\{{ item[:method_name].id }}(req, \{{ item[:params_type] }}.from_request(req)))
               }
             \{% end %}
           \{% end %}
@@ -102,10 +132,14 @@ module Routewig
           case normalized
           \{% for item in candidates %}
           when \{% for k, idx in item[:op_keys] %}\{% if idx > 0 %}, \{% end %}\{{ k }}\{% end %}
-            \{% if item[:arg_count] == 0 %}
+            \{% if item[:mode] == :no_args %}
               ::Routewig::Response.from(\{{ item[:method_name].id }})
-            \{% else %}
+            \{% elsif item[:mode] == :req_only %}
               ::Routewig::Response.from(\{{ item[:method_name].id }}(req))
+            \{% elsif item[:mode] == :params_only %}
+              ::Routewig::Response.from(\{{ item[:method_name].id }}(\{{ item[:params_type] }}.from_request(req)))
+            \{% elsif item[:mode] == :req_and_params %}
+              ::Routewig::Response.from(\{{ item[:method_name].id }}(req, \{{ item[:params_type] }}.from_request(req)))
             \{% end %}
           \{% end %}
           else
