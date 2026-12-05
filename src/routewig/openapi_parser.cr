@@ -92,47 +92,38 @@ module Routewig
   module OpenApiParser
     HTTP_METHODS = %w[get post put patch delete head options]
 
-    def self.parse_file(file_path : String, base_path : String = "", strict : Bool = false) : Array(RouteEntry)
-      parse_file_with_warnings(file_path, base_path, strict).routes
+    def self.parse_file(file_path : String, base_path : String = "") : Array(RouteEntry)
+      parse_file_with_warnings(file_path, base_path).routes
     end
 
-    def self.parse_yaml(yaml_content : String, base_path : String = "", strict : Bool = false) : Array(RouteEntry)
-      parse_yaml_with_warnings(yaml_content, base_path, strict).routes
+    def self.parse_yaml(yaml_content : String, base_path : String = "") : Array(RouteEntry)
+      parse_yaml_with_warnings(yaml_content, base_path).routes
     end
 
-    def self.parse_file_with_warnings(file_path : String, base_path : String = "", strict : Bool = false) : ParseResult
+    def self.parse_file_with_warnings(file_path : String, base_path : String = "") : ParseResult
       unless File.exists?(file_path) && File.file?(file_path)
-        msg = "OpenAPI file not found: #{file_path}"
-        raise OpenApiParseError.new(msg) if strict
-        return ParseResult.new(warnings: [msg])
+        raise OpenApiParseError.new("OpenAPI file not found: #{file_path}")
       end
-      parse_yaml_with_warnings(File.read(file_path), base_path, strict)
+      parse_yaml_with_warnings(File.read(file_path), base_path)
     rescue ex : IO::Error
-      raise OpenApiParseError.new("Failed to read OpenAPI file: #{ex.message}") if strict
-      ParseResult.new(warnings: ["Failed to read OpenAPI file: #{ex.message}"])
+      raise OpenApiParseError.new("Failed to read OpenAPI file: #{ex.message}")
     end
 
-    def self.parse_yaml_with_warnings(yaml_content : String, base_path : String = "", strict : Bool = false) : ParseResult
+    def self.parse_yaml_with_warnings(yaml_content : String, base_path : String = "") : ParseResult
       warnings = [] of String
       if yaml_content.strip.empty?
-        msg = "OpenAPI YAML is empty"
-        raise OpenApiParseError.new(msg) if strict
-        return ParseResult.new(warnings: [msg])
+        raise OpenApiParseError.new("OpenAPI YAML is empty")
       end
 
       doc = YAML.parse(yaml_content)
       root = doc.as_h?
       unless root
-        msg = "OpenAPI YAML root must be a mapping"
-        raise OpenApiParseError.new(msg) if strict
-        return ParseResult.new(warnings: [msg])
+        raise OpenApiParseError.new("OpenAPI YAML root must be a mapping")
       end
 
       paths_node = root[YAML::Any.new("paths")]?.try(&.as_h?)
       unless paths_node
-        msg = "OpenAPI YAML has no valid 'paths' mapping"
-        raise OpenApiParseError.new(msg) if strict
-        return ParseResult.new(warnings: [msg])
+        raise OpenApiParseError.new("OpenAPI YAML has no valid 'paths' mapping")
       end
 
       security_schemes = extract_security_schemes(root)
@@ -196,16 +187,13 @@ module Routewig
             request_body: request_body
           )
 
-          if strict
-            validate_strict_route!(routes.last)
-          end
+          validate_strict_route!(routes.last)
         end
       end
 
       ParseResult.new(routes, warnings, security_schemes, default_responses)
     rescue ex : YAML::ParseException
-      raise OpenApiParseError.new("Invalid OpenAPI YAML: #{ex.message}") if strict
-      ParseResult.new(warnings: ["Invalid OpenAPI YAML: #{ex.message}"])
+      raise OpenApiParseError.new("Invalid OpenAPI YAML: #{ex.message}")
     end
 
     def self.lookup_response_spec(responses : Hash(String, ResponseSpec), status : Int32) : ResponseSpec?

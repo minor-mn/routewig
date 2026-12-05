@@ -57,16 +57,15 @@ describe Routewig::OpenApiParser do
     routes[0].operation_id.should eq("get_healthz")
   end
 
-  it "returns empty array on broken YAML, empty string, or missing file in lenient mode, and raises in strict mode" do
-    Routewig::OpenApiParser.parse_yaml("").should eq([] of Routewig::RouteEntry)
-    Routewig::OpenApiParser.parse_yaml("{{broken: [yaml").should eq([] of Routewig::RouteEntry)
-    Routewig::OpenApiParser.parse_file("/nonexistent/path/openapi.yml").should eq([] of Routewig::RouteEntry)
-
+  it "raises OpenApiParseError on broken YAML, empty string, or missing file" do
     expect_raises(Routewig::OpenApiParseError) do
-      Routewig::OpenApiParser.parse_yaml("{{broken: [yaml", strict: true)
+      Routewig::OpenApiParser.parse_yaml("")
     end
     expect_raises(Routewig::OpenApiParseError) do
-      Routewig::OpenApiParser.parse_file("/nonexistent/path/openapi.yml", strict: true)
+      Routewig::OpenApiParser.parse_yaml("{{broken: [yaml")
+    end
+    expect_raises(Routewig::OpenApiParseError) do
+      Routewig::OpenApiParser.parse_file("/nonexistent/path/openapi.yml")
     end
   end
 
@@ -252,6 +251,12 @@ describe Routewig::OpenApiParser do
                       example: Documentation example
       paths:
         /users/{id}:
+          parameters:
+            - name: id
+              in: path
+              required: true
+              schema:
+                type: string
           get:
             operationId: get_user
             responses:

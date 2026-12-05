@@ -50,7 +50,6 @@ class StrictAndFileApi
   include Routewig::Router
 
   def initialize
-    self.strict = true
     load_openapi_yaml(<<-YAML)
       openapi: 3.0.3
       paths:
@@ -266,7 +265,7 @@ describe "Routewig strict mode & UploadedFile" do
                   schema: {}
       YAML
       expect_raises(Routewig::OpenApiParseError, /missing 'type'/) do
-        Routewig::OpenApiParser.parse_yaml(yaml, strict: true)
+        Routewig::OpenApiParser.parse_yaml(yaml)
       end
     end
 
@@ -279,7 +278,7 @@ describe "Routewig strict mode & UploadedFile" do
               operationId: get_item
       YAML
       expect_raises(Routewig::OpenApiParseError, /missing path parameter definition 'id'/) do
-        Routewig::OpenApiParser.parse_yaml(yaml, strict: true)
+        Routewig::OpenApiParser.parse_yaml(yaml)
       end
     end
 
@@ -297,7 +296,7 @@ describe "Routewig strict mode & UploadedFile" do
                     type: array
       YAML
       expect_raises(Routewig::OpenApiParseError, /missing 'items'/) do
-        Routewig::OpenApiParser.parse_yaml(yaml, strict: true)
+        Routewig::OpenApiParser.parse_yaml(yaml)
       end
     end
 
@@ -313,7 +312,7 @@ describe "Routewig strict mode & UploadedFile" do
                   application/json: {}
       YAML
       expect_raises(Routewig::OpenApiParseError, /missing schema/) do
-        Routewig::OpenApiParser.parse_yaml(yaml_no_schema, strict: true)
+        Routewig::OpenApiParser.parse_yaml(yaml_no_schema)
       end
 
       yaml_no_prop_type = <<-YAML
@@ -331,7 +330,7 @@ describe "Routewig strict mode & UploadedFile" do
                         foo: {}
       YAML
       expect_raises(Routewig::OpenApiParseError, /missing 'type'/) do
-        Routewig::OpenApiParser.parse_yaml(yaml_no_prop_type, strict: true)
+        Routewig::OpenApiParser.parse_yaml(yaml_no_prop_type)
       end
     end
 
@@ -350,7 +349,7 @@ describe "Routewig strict mode & UploadedFile" do
                     nullable: true
       YAML
       expect_raises(Routewig::OpenApiParseError, /nullable/) do
-        Routewig::OpenApiParser.parse_yaml(yaml, strict: true)
+        Routewig::OpenApiParser.parse_yaml(yaml)
       end
     end
 
@@ -374,7 +373,7 @@ describe "Routewig strict mode & UploadedFile" do
                   application/octet-stream: {}
                   image/*: {}
       YAML
-      routes = Routewig::OpenApiParser.parse_yaml(yaml, strict: true)
+      routes = Routewig::OpenApiParser.parse_yaml(yaml)
       routes.size.should eq(2)
     end
   end
@@ -382,8 +381,6 @@ describe "Routewig strict mode & UploadedFile" do
   describe "request-time strict validation" do
     it "accepts optional parameters when omitted and rejects unknown or mistyped parameters" do
       app = StrictAndFileApi.new
-      app.strict?.should be_true
-      app.unknown_param_policy.should eq(Routewig::UnknownParamPolicy::Reject)
 
       # Optional query params omitted -> 200 with zero-value normalization for non-null types
       status, _, body = dispatch_raw(app, "GET", "/users/42")

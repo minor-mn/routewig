@@ -1,4 +1,5 @@
 require "json"
+require "http/headers"
 require "http/formdata"
 
 module Routewig
@@ -21,12 +22,6 @@ module Routewig
     def empty? : Bool
       @body.empty?
     end
-  end
-
-  enum UnknownParamPolicy
-    Allow
-    Strip
-    Reject
   end
 
   class ParamSchema
@@ -139,46 +134,34 @@ module Routewig
   end
 
   module ParamValidator
-    def self.parse_and_validate(
-      entry : RouteEntry,
-      req : Request,
-      policy : UnknownParamPolicy = UnknownParamPolicy::Allow,
-      strict : Bool = false,
-    ) : Nil
-      effective_policy = strict ? UnknownParamPolicy::Reject : policy
+    def self.parse_and_validate(entry : RouteEntry, req : Request) : Nil
       raw_query = req.context.request.query
       has_query = !raw_query.nil? && !raw_query.empty?
-
-      if !strict && entry.request_body.nil? && entry.parameters.empty? && req.params.empty? && !has_query
-        return
-      end
 
       input : Hash(String, JSON::Any)? = nil
 
       if body_spec = entry.request_body
-        if parsed_body = parse_and_validate_body(body_spec, req, effective_policy, strict)
+        if parsed_body = parse_and_validate_body(body_spec, req)
           req.__routewig_set_permitted_body__(parsed_body)
           if obj = parsed_body.as_h?
             inp = (input ||= {} of String => JSON::Any)
             obj.each { |k, v| inp[k] = v }
           end
         end
-      elsif strict
-        if !req.body.empty?
-          raise BadRequestError.new("Unexpected request body")
-        end
+      elsif !req.body.empty?
+        raise BadRequestError.new("Unexpected request body")
       end
 
       unless entry.header_specs.empty?
         headers = req.headers
         entry.header_specs.each do |spec|
           if raw = headers[spec.name]?
-            (input ||= {} of String => JSON::Any)[spec.name] = coerce_param_value(raw, spec, effective_policy, strict)
+            (input ||= {} of String => JSON::Any)[spec.name] = coerce_param_value(raw, spec)
           elsif default_val = spec.schema.default_value
             (input ||= {} of String => JSON::Any)[spec.name] = default_val
           elsif spec.required?
             raise BadRequestError.new("Missing required header parameter: #{spec.name}")
-          elsif strict && !spec.schema.binary?
+          elsif !spec.schema.binary?
             if zero = spec.schema.zero_value
               (input ||= {} of String => JSON::Any)[spec.name] = zero
             end
@@ -190,12 +173,12 @@ module Routewig
         cookies = req.context.request.cookies
         entry.cookie_specs.each do |spec|
           if raw = cookies[spec.name]?.try(&.value)
-            (input ||= {} of String => JSON::Any)[spec.name] = coerce_param_value(raw, spec, effective_policy, strict)
+            (input ||= {} of String => JSON::Any)[spec.name] = coerce_param_value(raw, spec)
           elsif default_val = spec.schema.default_value
             (input ||= {} of String => JSON::Any)[spec.name] = default_val
           elsif spec.required?
             raise BadRequestError.new("Missing required cookie parameter: #{spec.name}")
-          elsif strict && !spec.schema.binary?
+          elsif !spec.schema.binary?
             if zero = spec.schema.zero_value
               (input ||= {} of String => JSON::Any)[spec.name] = zero
             end
@@ -212,34 +195,28 @@ module Routewig
             if spec.schema.types.includes?("array") && spec.schema.types.reject("null").size == 1
               raw_list = query_params.fetch_all(name)
               item_schema = spec.schema.items || ParamSchema.new(type: "string")
-              arr = raw_list.map { |v| coerce_string_or_json_value(v, item_schema, effective_policy, spec.label, false, strict) }
+              arr = raw_list.map { |v| coerce_string_or_json_value(v, item_schema, spec.label, false) }
               val = JSON::Any.new(arr)
               validate_constraints(val, spec.schema, spec.label)
               (input ||= {} of String => JSON::Any)[name] = val
             else
               raw = query_params[name]
-              (input ||= {} of String => JSON::Any)[name] = coerce_param_value(raw, spec, effective_policy, strict)
+              (input ||= {} of String => JSON::Any)[name] = coerce_param_value(raw, spec)
             end
           elsif default_val = spec.schema.default_value
             (input ||= {} of String => JSON::Any)[name] = default_val
           elsif spec.required?
             raise BadRequestError.new("Missing required query parameter: #{name}")
-          elsif strict && !spec.schema.binary?
+          elsif !spec.schema.binary?
             if zero = spec.schema.zero_value
               (input ||= {} of String => JSON::Any)[name] = zero
             end
           end
         end
 
-        query_params.each do |k, v|
-          next if query_specs.has_key?(k)
-          case effective_policy
-          when UnknownParamPolicy::Reject
+        query_params.each do |k, _v|
+          unless query_specs.has_key?(k)
             raise BadRequestError.new("Unknown query parameter: #{k}")
-          when UnknownParamPolicy::Strip
-          when UnknownParamPolicy::Allow
-            inp = (input ||= {} of String => JSON::Any)
-            inp[k] = JSON::Any.new(v) unless inp.has_key?(k)
           end
         end
       elsif !query_specs.empty?
@@ -248,7 +225,7 @@ module Routewig
             (input ||= {} of String => JSON::Any)[name] = default_val
           elsif spec.required?
             raise BadRequestError.new("Missing required query parameter: #{name}")
-          elsif strict && !spec.schema.binary?
+          elsif !spec.schema.binary?
             if zero = spec.schema.zero_value
               (input ||= {} of String => JSON::Any)[name] = zero
             end
@@ -261,11 +238,9 @@ module Routewig
         inp = (input ||= {} of String => JSON::Any)
         req.params.each do |name, raw|
           if spec = path_specs[name]?
-            inp[name] = coerce_param_value(raw, spec, effective_policy, strict)
-          elsif strict
-            raise BadRequestError.new("Unknown path parameter: #{name}")
+            inp[name] = coerce_param_value(raw, spec)
           else
-            inp[name] = JSON::Any.new(raw)
+            raise BadRequestError.new("Unknown path parameter: #{name}")
           end
         end
       end
@@ -276,34 +251,29 @@ module Routewig
     private def self.parse_and_validate_body(
       body_spec : RequestBodySpec,
       req : Request,
-      policy : UnknownParamPolicy,
-      strict : Bool,
     ) : JSON::Any?
       raw_ct_header = req.headers["Content-Type"]?
       req_media = raw_ct_header.try { |h| normalize_media_type(h) }
 
-      matched = match_content_spec(body_spec, req_media, strict)
+      matched = match_content_spec(body_spec, req_media)
 
       unless matched
-        if strict
-          if req_media.nil? && req.body.empty?
-            if body_spec.required?
-              raise BadRequestError.new("Missing required request body")
-            end
-            return nil
+        if req_media.nil? && req.body.empty?
+          if body_spec.required?
+            raise BadRequestError.new("Missing required request body")
           end
-          raise BadRequestError.new("Unsupported Content-Type: #{req_media || "(none)"}")
+          return nil
         end
-        return nil
+        raise BadRequestError.new("Unsupported Content-Type: #{req_media || "(none)"}")
       end
 
       matched_media, schema = matched
       base_matched = normalize_media_type(matched_media)
 
       if json_media_type?(base_matched)
-        parse_json_body(body_spec, schema, req, policy, strict)
+        parse_json_body(body_spec, schema, req)
       elsif base_matched == "multipart/form-data"
-        parse_multipart_body(body_spec, schema, req, policy, strict)
+        parse_multipart_body(body_spec, schema, req)
       else
         parse_binary_body(body_spec, base_matched, req_media, req)
         nil
@@ -313,39 +283,24 @@ module Routewig
     private def self.match_content_spec(
       body_spec : RequestBodySpec,
       req_media : String?,
-      strict : Bool,
     ) : Tuple(String, ParamSchema?)?
       specs = body_spec.content_specs
-      return nil if specs.empty?
+      return nil if specs.empty? || req_media.nil? || req_media.empty?
 
-      if req_media && !req_media.empty?
-        # 1. Exact match
-        specs.each do |pattern, schema|
-          return {pattern, schema} if normalize_media_type(pattern) == req_media
-        end
-
-        # 2. Type wildcard match (e.g. image/*)
-        req_type = req_media.split('/', 2)[0]
-        specs.each do |pattern, schema|
-          norm = normalize_media_type(pattern)
-          if norm.ends_with?("/*") && norm[0...-2] == req_type
-            return {pattern, schema}
-          end
-        end
-
-        # 3. Universal wildcard match (*/*)
-        specs.each do |pattern, schema|
-          return {pattern, schema} if normalize_media_type(pattern) == "*/*"
-        end
-
-        return nil
+      specs.each do |pattern, schema|
+        return {pattern, schema} if normalize_media_type(pattern) == req_media
       end
 
-      # No Content-Type header on request
-      if !strict
-        if (ct = body_spec.content_type) && json_media_type?(ct)
-          return {ct, body_spec.schema}
+      req_type = req_media.split('/', 2)[0]
+      specs.each do |pattern, schema|
+        norm = normalize_media_type(pattern)
+        if norm.ends_with?("/*") && norm[0...-2] == req_type
+          return {pattern, schema}
         end
+      end
+
+      specs.each do |pattern, schema|
+        return {pattern, schema} if normalize_media_type(pattern) == "*/*"
       end
 
       nil
@@ -355,8 +310,6 @@ module Routewig
       body_spec : RequestBodySpec,
       schema : ParamSchema?,
       req : Request,
-      policy : UnknownParamPolicy,
-      strict : Bool,
     ) : JSON::Any?
       raw = req.body.strip
       if raw.empty?
@@ -373,7 +326,7 @@ module Routewig
       end
 
       if schema
-        validate_json_value(parsed, schema, policy, "body", strict)
+        validate_json_value(parsed, schema, "body")
       else
         parsed
       end
@@ -383,8 +336,6 @@ module Routewig
       body_spec : RequestBodySpec,
       schema : ParamSchema?,
       req : Request,
-      policy : UnknownParamPolicy,
-      strict : Bool,
     ) : JSON::Any?
       body_io = req.context.request.body
       unless body_io
@@ -395,14 +346,7 @@ module Routewig
       end
 
       props = schema.try(&.properties)
-      effective_policy = case schema.try(&.additional_properties)
-                         when false
-                           UnknownParamPolicy::Reject
-                         when true
-                           UnknownParamPolicy::Allow
-                         else
-                           policy
-                         end
+      allow_extra = schema.try(&.additional_properties) == true
 
       fields = {} of String => JSON::Any
       array_fields = {} of String => Array(JSON::Any)
@@ -419,15 +363,7 @@ module Routewig
           if is_file_part
             if props
               if prop_schema.nil?
-                case effective_policy
-                when UnknownParamPolicy::Reject
-                  raise BadRequestError.new("Unknown multipart field: #{part_name}")
-                when UnknownParamPolicy::Strip
-                  part.body.skip_to_end
-                  next
-                when UnknownParamPolicy::Allow
-                  # fall through and store file
-                end
+                raise BadRequestError.new("Unknown multipart field: #{part_name}") unless allow_extra
               elsif !binary_schema?(prop_schema)
                 raise BadRequestError.new("Expected non-file value for body.#{part_name}")
               end
@@ -448,21 +384,15 @@ module Routewig
             raw_val = part.body.gets_to_end
             if props
               if prop_schema.nil?
-                case effective_policy
-                when UnknownParamPolicy::Reject
-                  raise BadRequestError.new("Unknown multipart field: #{part_name}")
-                when UnknownParamPolicy::Strip
-                  next
-                when UnknownParamPolicy::Allow
-                  fields[part_name] = JSON::Any.new(raw_val)
-                end
+                raise BadRequestError.new("Unknown multipart field: #{part_name}") unless allow_extra
+                fields[part_name] = JSON::Any.new(raw_val)
               elsif prop_schema.types.includes?("array") && prop_schema.types.reject("null").size == 1
                 item_schema = prop_schema.items || ParamSchema.new(type: "string")
-                coerced = coerce_string_or_json_value(raw_val, item_schema, policy, "body.#{part_name}[]", false, strict)
+                coerced = coerce_string_or_json_value(raw_val, item_schema, "body.#{part_name}[]", false)
                 (array_fields[part_name] ||= [] of JSON::Any) << coerced
               else
                 is_req = schema.try(&.required_fields.includes?(part_name)) == true
-                fields[part_name] = coerce_string_or_json_value(raw_val, prop_schema, policy, "body.#{part_name}", is_req, strict)
+                fields[part_name] = coerce_string_or_json_value(raw_val, prop_schema, "body.#{part_name}", is_req)
               end
             else
               fields[part_name] = JSON::Any.new(raw_val)
@@ -497,7 +427,7 @@ module Routewig
           next if fields.has_key?(prop_name) || files.has_key?(prop_name)
           if default_val = prop_schema.default_value
             fields[prop_name] = default_val
-          elsif strict && !req_fields.includes?(prop_name) && !binary_schema?(prop_schema)
+          elsif !req_fields.includes?(prop_name) && !binary_schema?(prop_schema)
             if zero = prop_schema.zero_value
               fields[prop_name] = zero
             end
@@ -579,16 +509,11 @@ module Routewig
       base == "application/json" || base.ends_with?("+json")
     end
 
-    private def self.coerce_param_value(
-      raw : String,
-      spec : ParameterSpec,
-      policy : UnknownParamPolicy,
-      strict : Bool = false,
-    ) : JSON::Any
+    private def self.coerce_param_value(raw : String, spec : ParameterSpec) : JSON::Any
       if (ct = spec.content_type) && json_media_type?(ct)
         if raw.empty?
           return JSON::Any.new(nil) if spec.schema.nullable?
-          if strict && spec.required?
+          if spec.required?
             raise BadRequestError.new("Empty value not allowed for required #{spec.label}")
           end
         end
@@ -597,24 +522,22 @@ module Routewig
         rescue JSON::ParseException
           raise BadRequestError.new("Invalid JSON for #{spec.label}")
         end
-        return validate_json_value(parsed, spec.schema, policy, spec.label, strict)
+        return validate_json_value(parsed, spec.schema, spec.label)
       end
 
-      coerce_string_or_json_value(raw, spec.schema, policy, spec.label, spec.required?, strict)
+      coerce_string_or_json_value(raw, spec.schema, spec.label, spec.required?)
     end
 
     private def self.coerce_string_or_json_value(
       raw : String,
       schema : ParamSchema,
-      policy : UnknownParamPolicy,
       label : String,
       required : Bool = false,
-      strict : Bool = false,
     ) : JSON::Any
       if raw.empty?
         if schema.nullable?
           return JSON::Any.new(nil)
-        elsif strict && required
+        elsif required
           raise BadRequestError.new("Empty value not allowed for required #{label}")
         end
       end
@@ -627,19 +550,13 @@ module Routewig
         rescue JSON::ParseException
           raise BadRequestError.new("Invalid JSON object for #{label}")
         end
-        return validate_json_value(parsed, schema, policy, label, strict)
+        return validate_json_value(parsed, schema, label)
       end
 
-      coerce_string_value(raw, schema, label, policy, strict)
+      coerce_string_value(raw, schema, label)
     end
 
-    private def self.coerce_string_value(
-      raw : String,
-      schema : ParamSchema,
-      label : String,
-      policy : UnknownParamPolicy = UnknownParamPolicy::Allow,
-      strict : Bool = false,
-    ) : JSON::Any
+    private def self.coerce_string_value(raw : String, schema : ParamSchema, label : String) : JSON::Any
       non_null_types = schema.types.reject("null")
 
       val = if non_null_types.empty?
@@ -648,9 +565,9 @@ module Routewig
               end
               JSON::Any.new(raw)
             elsif non_null_types.size == 1
-              coerce_single_string_type(raw, non_null_types[0], schema, label, policy, strict)
+              coerce_single_string_type(raw, non_null_types[0], schema, label)
             else
-              coerce_union_string_type(raw, non_null_types, schema, label, policy, strict)
+              coerce_union_string_type(raw, non_null_types, schema, label)
             end
 
       validate_constraints(val, schema, label)
@@ -662,8 +579,6 @@ module Routewig
       type : String,
       schema : ParamSchema,
       label : String,
-      policy : UnknownParamPolicy,
-      strict : Bool,
     ) : JSON::Any
       case type
       when "integer"
@@ -691,7 +606,7 @@ module Routewig
         rescue JSON::ParseException
           raise BadRequestError.new("Invalid JSON object for #{label}")
         end
-        validate_json_value(parsed, schema, policy, label, strict)
+        validate_json_value(parsed, schema, label)
       else
         JSON::Any.new(raw)
       end
@@ -702,8 +617,6 @@ module Routewig
       types : Array(String),
       schema : ParamSchema,
       label : String,
-      policy : UnknownParamPolicy,
-      strict : Bool,
     ) : JSON::Any
       if types.includes?("integer") && raw.matches?(/\A[+-]?\d+\z/)
         if num = raw.to_i64?
@@ -728,7 +641,7 @@ module Routewig
         begin
           parsed = JSON.parse(raw)
           if obj = parsed.as_h?
-            return validate_json_object(obj, schema, policy, label, strict)
+            return validate_json_object(obj, schema, label)
           end
         rescue JSON::ParseException
         end
@@ -744,21 +657,14 @@ module Routewig
     private def self.validate_json_value(
       value : JSON::Any,
       schema : ParamSchema,
-      policy : UnknownParamPolicy,
       label : String,
-      strict : Bool = false,
     ) : JSON::Any
       if value.raw.nil?
-        return value if schema.nullable? || schema.types.empty?
+        return value if schema.nullable?
         raise BadRequestError.new("Null value not allowed for #{label}")
       end
 
       types = schema.types
-      if types.empty?
-        validate_constraints(value, schema, label)
-        return value
-      end
-
       raw = value.raw
       result = case raw
                when String
@@ -787,7 +693,7 @@ module Routewig
                  end
                  if item_schema = schema.items
                    mapped = raw.map_with_index do |item, idx|
-                     validate_json_value(item, item_schema, policy, "#{label}[#{idx}]", strict)
+                     validate_json_value(item, item_schema, "#{label}[#{idx}]")
                    end
                    JSON::Any.new(mapped)
                  else
@@ -797,7 +703,7 @@ module Routewig
                  unless types.includes?("object")
                    raise BadRequestError.new("Expected #{types.join(" | ")} for #{label}")
                  end
-                 validate_json_object(raw, schema, policy, label, strict)
+                 validate_json_object(raw, schema, label)
                else
                  raise BadRequestError.new("Expected #{types.join(" | ")} for #{label}")
                end
@@ -809,21 +715,10 @@ module Routewig
     private def self.validate_json_object(
       obj : Hash(String, JSON::Any),
       schema : ParamSchema,
-      policy : UnknownParamPolicy,
       label : String,
-      strict : Bool = false,
     ) : JSON::Any
       props = schema.properties
-
-      effective_policy = case schema.additional_properties
-                         when false
-                           UnknownParamPolicy::Reject
-                         when true
-                           UnknownParamPolicy::Allow
-                         else
-                           policy
-                         end
-
+      allow_extra = schema.additional_properties == true
       filtered = {} of String => JSON::Any
 
       if props
@@ -831,10 +726,10 @@ module Routewig
 
         props.each do |prop_name, prop_schema|
           if obj.has_key?(prop_name)
-            filtered[prop_name] = validate_json_value(obj[prop_name], prop_schema, policy, "#{label}.#{prop_name}", strict)
+            filtered[prop_name] = validate_json_value(obj[prop_name], prop_schema, "#{label}.#{prop_name}")
           elsif default_val = prop_schema.default_value
             filtered[prop_name] = default_val
-          elsif strict && !req_fields.includes?(prop_name)
+          elsif !req_fields.includes?(prop_name)
             if zero = prop_schema.zero_value
               filtered[prop_name] = zero
             end
@@ -849,13 +744,10 @@ module Routewig
 
         obj.each do |k, v|
           next if props.has_key?(k)
-          case effective_policy
-          when UnknownParamPolicy::Reject
+          unless allow_extra
             raise BadRequestError.new("Unknown field: #{label}.#{k}")
-          when UnknownParamPolicy::Strip
-          when UnknownParamPolicy::Allow
-            filtered[k] = v
           end
+          filtered[k] = v
         end
       else
         schema.required_fields.each do |req_field|
