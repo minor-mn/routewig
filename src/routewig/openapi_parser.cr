@@ -195,6 +195,10 @@ module Routewig
             parameters: merged_params,
             request_body: request_body
           )
+
+          if strict
+            validate_strict_route!(routes.last)
+          end
         end
       end
 
@@ -281,13 +285,37 @@ module Routewig
 
         required = location == "path" || (param_map[YAML::Any.new("required")]?.try(&.as_bool?) == true)
         x_pattern = param_map[YAML::Any.new("x-pattern")]?.try(&.as_s?)
-        schema = parse_param_schema(param_map[YAML::Any.new("schema")]?, root, warnings, name, x_pattern)
+        param_content_type : String? = nil
+
+        schema = if raw_schema = param_map[YAML::Any.new("schema")]?
+                   parse_param_schema(raw_schema, root, warnings, name, x_pattern)
+                 elsif content_map = param_map[YAML::Any.new("content")]?.try(&.as_h?)
+                   extracted_schema : ParamSchema? = nil
+                   content_map.each do |raw_media, raw_media_spec|
+                     media = raw_media.as_s?
+                     next unless media
+                     media_map = resolve_local_ref(raw_media_spec, root)
+                     param_content_type = media
+                     extracted_schema = parse_param_schema(
+                       media_map.try { |m| m[YAML::Any.new("schema")]? },
+                       root,
+                       warnings,
+                       name,
+                       x_pattern
+                     )
+                     break if json_media_type?(media)
+                   end
+                   extracted_schema || parse_param_schema(nil, root, warnings, name, x_pattern)
+                 else
+                   parse_param_schema(nil, root, warnings, name, x_pattern)
+                 end
 
         params << ParameterSpec.new(
           name: name,
           location: location,
           required: required,
-          schema: schema
+          schema: schema,
+          content_type: param_content_type
         )
       end
 
@@ -307,6 +335,10 @@ module Routewig
       content_map = body_map[YAML::Any.new("content")]?.try(&.as_h?)
       return RequestBodySpec.new(required: required) unless content_map
 
+      content_specs = {} of String => ParamSchema?
+      first_media : String? = nil
+      first_schema : ParamSchema? = nil
+
       content_map.each do |raw_media, raw_media_spec|
         media = raw_media.as_s?
         next unless media
@@ -314,10 +346,19 @@ module Routewig
         schema = media_map.try { |m| m[YAML::Any.new("schema")]? }.try do |s|
           parse_param_schema(s, root, warnings, "requestBody", nil)
         end
-        return RequestBodySpec.new(required: required, content_type: media, schema: schema)
+        content_specs[media] = schema
+        if first_media.nil?
+          first_media = media
+          first_schema = schema
+        end
       end
 
-      RequestBodySpec.new(required: required)
+      RequestBodySpec.new(
+        required: required,
+        content_type: first_media,
+        schema: first_schema,
+        content_specs: content_specs
+      )
     end
 
     private def self.parse_param_schema(
@@ -339,25 +380,22 @@ module Routewig
         return ParamSchema.new(pattern: pat)
       end
 
-      type_str : String? = nil
-      nullable = schema_map[YAML::Any.new("nullable")]?.try(&.as_bool?) == true
+      types = [] of String
+      has_deprecated_nullable = schema_map.has_key?(YAML::Any.new("nullable"))
 
       if raw_type = schema_map[YAML::Any.new("type")]?
         if s = raw_type.as_s?
-          type_str = s
+          types << s
         elsif arr = raw_type.as_a?
           arr.each do |t|
             if ts = t.as_s?
-              if ts == "null"
-                nullable = true
-              else
-                type_str ||= ts
-              end
+              types << ts unless types.includes?(ts)
             end
           end
         end
       end
 
+      format_str = schema_map[YAML::Any.new("format")]?.try(&.as_s?)
       pattern_str = x_pattern || schema_map[YAML::Any.new("pattern")]?.try(&.as_s?)
       pattern = pattern_str.try { |p| compile_param_pattern(p, label, warnings) }
 
@@ -394,7 +432,7 @@ module Routewig
           end
         end
         properties = props_map
-        type_str ||= "object"
+        types << "object" if types.empty?
       end
 
       additional_properties : Bool? = nil
@@ -409,8 +447,9 @@ module Routewig
       end
 
       ParamSchema.new(
-        type: type_str,
-        nullable: nullable,
+        types: types,
+        format: format_str,
+        has_deprecated_nullable: has_deprecated_nullable,
         pattern: pattern,
         min_length: min_length,
         max_length: max_length,
@@ -423,6 +462,73 @@ module Routewig
         additional_properties: additional_properties,
         items: items
       )
+    end
+
+    STRICT_ALLOWED_TYPES = {"string", "integer", "number", "boolean", "array", "object", "null", "file"}
+
+    private def self.validate_strict_route!(entry : RouteEntry) : Nil
+      route_label = "#{entry.method} #{entry.path}"
+
+      entry.path.scan(/\{([^}]+)\}/) do |m|
+        param_name = m[1]
+        unless entry.path_specs.has_key?(param_name)
+          raise OpenApiParseError.new("Strict mode: missing path parameter definition '#{param_name}' for #{route_label}")
+        end
+      end
+
+      entry.parameters.each do |spec|
+        validate_strict_schema!(spec.schema, "#{spec.label} on #{route_label}")
+      end
+
+      if body = entry.request_body
+        if body.content_specs.empty?
+          raise OpenApiParseError.new("Strict mode: requestBody has no content definition for #{route_label}")
+        end
+
+        body.content_specs.each do |media_type, schema|
+          base_ct = media_type.split(';', 2)[0].strip.downcase
+          requires_schema = json_media_type?(media_type) ||
+                            base_ct == "multipart/form-data" ||
+                            base_ct == "application/x-www-form-urlencoded"
+          if schema
+            validate_strict_schema!(schema, "requestBody(#{media_type}) on #{route_label}")
+          elsif requires_schema
+            raise OpenApiParseError.new("Strict mode: missing schema for requestBody '#{media_type}' on #{route_label}")
+          end
+        end
+      end
+    end
+
+    private def self.validate_strict_schema!(schema : ParamSchema, label : String) : Nil
+      if schema.has_deprecated_nullable?
+        raise OpenApiParseError.new("Strict mode: OpenAPI 3.0 'nullable' keyword is not supported (use type: [..., \"null\"]) for #{label}")
+      end
+
+      if schema.types.empty?
+        raise OpenApiParseError.new("Strict mode: missing 'type' in schema for #{label}")
+      end
+
+      schema.types.each do |t|
+        unless STRICT_ALLOWED_TYPES.includes?(t)
+          raise OpenApiParseError.new("Strict mode: unsupported schema type '#{t}' for #{label}")
+        end
+      end
+
+      if schema.types.includes?("array")
+        items = schema.items
+        unless items
+          raise OpenApiParseError.new("Strict mode: missing 'items' in array schema for #{label}")
+        end
+        validate_strict_schema!(items, "#{label}[]")
+      end
+
+      if schema.types.includes?("object")
+        if props = schema.properties
+          props.each do |prop_name, prop_schema|
+            validate_strict_schema!(prop_schema, "#{label}.#{prop_name}")
+          end
+        end
+      end
     end
 
     private def self.compile_param_pattern(pattern_str : String, label : String, warnings : Array(String)) : Regex?
