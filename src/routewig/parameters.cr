@@ -771,7 +771,7 @@ module Routewig
         if (max_len = schema.max_length) && raw.size > max_len
           raise BadRequestError.new("#{label} exceeds maximum length #{max_len}")
         end
-        if (pat = schema.pattern) && !pat.matches?(raw)
+        if (pat = schema.pattern) && (!raw.valid_encoding? || !pat.matches?(raw))
           raise BadRequestError.new("#{label} does not match pattern")
         end
       end

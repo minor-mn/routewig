@@ -93,14 +93,14 @@ module Routewig
             else
               nil
             end
-      return nil unless val
+      return nil unless val && val.valid_encoding?
       trimmed = val.strip
       trimmed.empty? ? nil : trimmed
     end
 
     private def extract_bearer_token(headers : HTTP::Headers) : String?
       raw = headers["Authorization"]?
-      return nil unless raw
+      return nil unless raw && raw.valid_encoding?
       if m = raw.strip.match(/\ABearer\s+(\S+)\z/i)
         m[1]
       end
@@ -108,7 +108,7 @@ module Routewig
 
     private def extract_basic_credential(headers : HTTP::Headers) : String?
       raw = headers["Authorization"]?
-      return nil unless raw
+      return nil unless raw && raw.valid_encoding?
       if m = raw.strip.match(/\ABasic\s+(\S+)\z/i)
         Base64.decode_string(m[1])
       end
