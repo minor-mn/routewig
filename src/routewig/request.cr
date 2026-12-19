@@ -340,7 +340,7 @@ module Routewig
 
     def bearer_token : String?
       raw = headers["Authorization"]?
-      return nil unless raw
+      return nil unless raw && raw.valid_encoding?
       if m = raw.strip.match(/\ABearer\s+(\S+)\z/i)
         m[1]
       end
