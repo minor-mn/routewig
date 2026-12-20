@@ -1,5 +1,5 @@
-require "yaml"
 require "json"
+require "libyaml"
 
 module Routewig
   class OpenApiParseError < Exception
@@ -115,45 +115,43 @@ module Routewig
         raise OpenApiParseError.new("OpenAPI YAML is empty")
       end
 
-      doc = YAML.parse(yaml_content)
+      doc = Libyaml.to_json_any(yaml_content)
       root = doc.as_h?
       unless root
         raise OpenApiParseError.new("OpenAPI YAML root must be a mapping")
       end
 
-      paths_node = root[YAML::Any.new("paths")]?.try(&.as_h?)
+      paths_node = root["paths"]?.try(&.as_h?)
       unless paths_node
         raise OpenApiParseError.new("OpenAPI YAML has no valid 'paths' mapping")
       end
 
       security_schemes = extract_security_schemes(root)
-      global_security = extract_security(root[YAML::Any.new("security")]?)
-      default_responses = extract_responses(root[YAML::Any.new("x-default-responses")]?, root)
+      global_security = extract_security(root["security"]?)
+      default_responses = extract_responses(root["x-default-responses"]?, root)
 
       normalized_base = normalize_base_path(base_path)
       routes = [] of RouteEntry
 
-      paths_node.each do |raw_path, path_item|
-        path_str = raw_path.as_s?
-        next unless path_str
+      paths_node.each do |path_str, path_item|
         path_map = path_item.as_h?
         next unless path_map
 
         full_path = join_paths(normalized_base, path_str)
-        path_level_params = extract_parameters(path_map[YAML::Any.new("parameters")]?, root, warnings)
+        path_level_params = extract_parameters(path_map["parameters"]?, root, warnings)
 
         HTTP_METHODS.each do |http_method|
-          op_node = path_map[YAML::Any.new(http_method)]?.try(&.as_h?)
+          op_node = path_map[http_method]?.try(&.as_h?)
           next unless op_node
 
-          op_id = op_node[YAML::Any.new("x-handler")]?.try(&.as_s?) ||
-                  op_node[YAML::Any.new("operationId")]?.try(&.as_s?) ||
+          op_id = op_node["x-handler"]?.try(&.as_s?) ||
+                  op_node["operationId"]?.try(&.as_s?) ||
                   default_operation_id(http_method, full_path)
 
-          controller_name = op_node[YAML::Any.new("x-controller")]?.try(&.as_s?)
-          tags = extract_tags(op_node[YAML::Any.new("tags")]?)
+          controller_name = op_node["x-controller"]?.try(&.as_s?)
+          tags = extract_tags(op_node["tags"]?)
 
-          op_params = extract_parameters(op_node[YAML::Any.new("parameters")]?, root, warnings)
+          op_params = extract_parameters(op_node["parameters"]?, root, warnings)
           merged_params = merge_parameters(path_level_params, op_params)
           patterns = {} of String => Regex
           merged_params.each do |p|
@@ -162,12 +160,12 @@ module Routewig
             end
           end
 
-          request_body = extract_request_body(op_node[YAML::Any.new("requestBody")]?, root, warnings)
+          request_body = extract_request_body(op_node["requestBody"]?, root, warnings)
 
           has_max_body, max_body_val = extract_max_body_size(op_node, warnings)
-          responses = extract_responses(op_node[YAML::Any.new("responses")]?, root)
-          op_security = if op_node.has_key?(YAML::Any.new("security"))
-                          extract_security(op_node[YAML::Any.new("security")]?)
+          responses = extract_responses(op_node["responses"]?, root)
+          op_security = if op_node.has_key?("security")
+                          extract_security(op_node["security"]?)
                         else
                           global_security
                         end
@@ -192,7 +190,7 @@ module Routewig
       end
 
       ParseResult.new(routes, warnings, security_schemes, default_responses)
-    rescue ex : YAML::ParseException
+    rescue ex : Libyaml::Error
       raise OpenApiParseError.new("Invalid OpenAPI YAML: #{ex.message}")
     end
 
@@ -219,7 +217,7 @@ module Routewig
       "#{base}#{p}"
     end
 
-    private def self.extract_tags(node : YAML::Any?) : Array(String)
+    private def self.extract_tags(node : JSON::Any?) : Array(String)
       tags = [] of String
       return tags unless node
       if arr = node.as_a?
@@ -252,8 +250,8 @@ module Routewig
     end
 
     private def self.extract_parameters(
-      params_node : YAML::Any?,
-      root : Hash(YAML::Any, YAML::Any),
+      params_node : JSON::Any?,
+      root : Hash(String, JSON::Any),
       warnings : Array(String),
     ) : Array(ParameterSpec)
       params = [] of ParameterSpec
@@ -265,27 +263,25 @@ module Routewig
         param_map = resolve_local_ref(param_any, root)
         next unless param_map
 
-        location = param_map[YAML::Any.new("in")]?.try(&.as_s?).try(&.strip.downcase)
+        location = param_map["in"]?.try(&.as_s?).try(&.strip.downcase)
         next unless location && (location == "path" || location == "query" || location == "header" || location == "cookie")
 
-        name = param_map[YAML::Any.new("name")]?.try(&.as_s?)
+        name = param_map["name"]?.try(&.as_s?)
         next unless name
 
-        required = location == "path" || (param_map[YAML::Any.new("required")]?.try(&.as_bool?) == true)
-        x_pattern = param_map[YAML::Any.new("x-pattern")]?.try(&.as_s?)
+        required = location == "path" || (param_map["required"]?.try(&.as_bool?) == true)
+        x_pattern = param_map["x-pattern"]?.try(&.as_s?)
         param_content_type : String? = nil
 
-        schema = if raw_schema = param_map[YAML::Any.new("schema")]?
+        schema = if raw_schema = param_map["schema"]?
                    parse_param_schema(raw_schema, root, warnings, name, x_pattern)
-                 elsif content_map = param_map[YAML::Any.new("content")]?.try(&.as_h?)
+                 elsif content_map = param_map["content"]?.try(&.as_h?)
                    extracted_schema : ParamSchema? = nil
-                   content_map.each do |raw_media, raw_media_spec|
-                     media = raw_media.as_s?
-                     next unless media
+                   content_map.each do |media, raw_media_spec|
                      media_map = resolve_local_ref(raw_media_spec, root)
                      param_content_type = media
                      extracted_schema = parse_param_schema(
-                       media_map.try { |m| m[YAML::Any.new("schema")]? },
+                       media_map.try { |m| m["schema"]? },
                        root,
                        warnings,
                        name,
@@ -311,27 +307,25 @@ module Routewig
     end
 
     private def self.extract_request_body(
-      body_node : YAML::Any?,
-      root : Hash(YAML::Any, YAML::Any),
+      body_node : JSON::Any?,
+      root : Hash(String, JSON::Any),
       warnings : Array(String),
     ) : RequestBodySpec?
       return nil unless body_node
       body_map = resolve_local_ref(body_node, root)
       return nil unless body_map
 
-      required = body_map[YAML::Any.new("required")]?.try(&.as_bool?) == true
-      content_map = body_map[YAML::Any.new("content")]?.try(&.as_h?)
+      required = body_map["required"]?.try(&.as_bool?) == true
+      content_map = body_map["content"]?.try(&.as_h?)
       return RequestBodySpec.new(required: required) unless content_map
 
       content_specs = {} of String => ParamSchema?
       first_media : String? = nil
       first_schema : ParamSchema? = nil
 
-      content_map.each do |raw_media, raw_media_spec|
-        media = raw_media.as_s?
-        next unless media
+      content_map.each do |media, raw_media_spec|
         media_map = resolve_local_ref(raw_media_spec, root)
-        schema = media_map.try { |m| m[YAML::Any.new("schema")]? }.try do |s|
+        schema = media_map.try { |m| m["schema"]? }.try do |s|
           parse_param_schema(s, root, warnings, "requestBody", nil)
         end
         content_specs[media] = schema
@@ -350,8 +344,8 @@ module Routewig
     end
 
     private def self.parse_param_schema(
-      schema_node : YAML::Any?,
-      root : Hash(YAML::Any, YAML::Any),
+      schema_node : JSON::Any?,
+      root : Hash(String, JSON::Any),
       warnings : Array(String),
       label : String,
       x_pattern : String?,
@@ -369,9 +363,9 @@ module Routewig
       end
 
       types = [] of String
-      has_deprecated_nullable = schema_map.has_key?(YAML::Any.new("nullable"))
+      has_deprecated_nullable = schema_map.has_key?("nullable")
 
-      if raw_type = schema_map[YAML::Any.new("type")]?
+      if raw_type = schema_map["type"]?
         if s = raw_type.as_s?
           types << s
         elsif arr = raw_type.as_a?
@@ -383,27 +377,20 @@ module Routewig
         end
       end
 
-      format_str = schema_map[YAML::Any.new("format")]?.try(&.as_s?)
-      pattern_str = x_pattern || schema_map[YAML::Any.new("pattern")]?.try(&.as_s?)
+      format_str = schema_map["format"]?.try(&.as_s?)
+      pattern_str = x_pattern || schema_map["pattern"]?.try(&.as_s?)
       pattern = pattern_str.try { |p| compile_param_pattern(p, label, warnings) }
 
-      min_length = schema_map[YAML::Any.new("minLength")]?.try(&.as_i?)
-      max_length = schema_map[YAML::Any.new("maxLength")]?.try(&.as_i?)
-      minimum = yaml_number_to_f64(schema_map[YAML::Any.new("minimum")]?)
-      maximum = yaml_number_to_f64(schema_map[YAML::Any.new("maximum")]?)
+      min_length = schema_map["minLength"]?.try(&.as_i?)
+      max_length = schema_map["maxLength"]?.try(&.as_i?)
+      minimum = json_number_to_f64(schema_map["minimum"]?)
+      maximum = json_number_to_f64(schema_map["maximum"]?)
 
-      enum_values : Array(JSON::Any)? = nil
-      if raw_enum = schema_map[YAML::Any.new("enum")]?.try(&.as_a?)
-        enum_values = raw_enum.map { |v| yaml_any_to_json_any(v) }
-      end
-
-      default_value : JSON::Any? = nil
-      if raw_default = schema_map[YAML::Any.new("const")]? || schema_map[YAML::Any.new("default")]?
-        default_value = yaml_any_to_json_any(raw_default)
-      end
+      enum_values : Array(JSON::Any)? = schema_map["enum"]?.try(&.as_a?)
+      default_value : JSON::Any? = schema_map["const"]? || schema_map["default"]?
 
       required_fields = [] of String
-      if raw_req = schema_map[YAML::Any.new("required")]?.try(&.as_a?)
+      if raw_req = schema_map["required"]?.try(&.as_a?)
         raw_req.each do |r|
           if s = r.as_s?
             required_fields << s
@@ -412,25 +399,23 @@ module Routewig
       end
 
       properties : Hash(String, ParamSchema)? = nil
-      if raw_props = schema_map[YAML::Any.new("properties")]?.try(&.as_h?)
+      if raw_props = schema_map["properties"]?.try(&.as_h?)
         props_map = {} of String => ParamSchema
-        raw_props.each do |raw_key, raw_prop|
-          if key = raw_key.as_s?
-            props_map[key] = parse_param_schema(raw_prop, root, warnings, "#{label}.#{key}", nil, depth + 1)
-          end
+        raw_props.each do |key, raw_prop|
+          props_map[key] = parse_param_schema(raw_prop, root, warnings, "#{label}.#{key}", nil, depth + 1)
         end
         properties = props_map
         types << "object" if types.empty?
       end
 
       additional_properties : Bool? = nil
-      if raw_add = schema_map[YAML::Any.new("additionalProperties")]?
+      if raw_add = schema_map["additionalProperties"]?
         b = raw_add.as_bool?
         additional_properties = b unless b.nil?
       end
 
       items : ParamSchema? = nil
-      if raw_items = schema_map[YAML::Any.new("items")]?
+      if raw_items = schema_map["items"]?
         items = parse_param_schema(raw_items, root, warnings, "#{label}[]", nil, depth + 1)
       end
 
@@ -528,7 +513,7 @@ module Routewig
       end
     end
 
-    private def self.yaml_number_to_f64(node : YAML::Any?) : Float64?
+    private def self.json_number_to_f64(node : JSON::Any?) : Float64?
       return nil unless node
       case raw = node.raw
       when Int64   then raw.to_f64
@@ -537,21 +522,16 @@ module Routewig
       end
     end
 
-    private def self.yaml_any_to_json_any(node : YAML::Any) : JSON::Any
-      JSON.parse(yaml_any_to_json(node))
-    end
-
     private def self.safe_compile_regex(pattern : String) : Regex?
       Regex.new("\\A(?:#{pattern})\\z")
     rescue ArgumentError
       nil
     end
 
-    private def self.extract_max_body_size(op_node : Hash(YAML::Any, YAML::Any), warnings : Array(String)) : Tuple(Bool, Int64?)
-      key = YAML::Any.new("x-max-body-size")
-      return {false, nil} unless op_node.has_key?(key)
+    private def self.extract_max_body_size(op_node : Hash(String, JSON::Any), warnings : Array(String)) : Tuple(Bool, Int64?)
+      return {false, nil} unless op_node.has_key?("x-max-body-size")
 
-      val = op_node[key]
+      val = op_node["x-max-body-size"]
       return {true, nil} if val.raw.nil?
 
       if num = val.as_i64?
@@ -593,38 +573,31 @@ module Routewig
     end
 
     private def self.extract_responses(
-      responses_node : YAML::Any?,
-      root : Hash(YAML::Any, YAML::Any),
+      responses_node : JSON::Any?,
+      root : Hash(String, JSON::Any),
     ) : Hash(String, ResponseSpec)
       result = {} of String => ResponseSpec
       return result unless responses_node
       resp_map = responses_node.as_h?
       return result unless resp_map
 
-      resp_map.each do |raw_status, raw_spec|
-        status_key = raw_status.as_s? || raw_status.as_i?.try(&.to_s)
-        next unless status_key
-
+      resp_map.each do |status_key, raw_spec|
         spec_map = resolve_local_ref(raw_spec, root)
         next unless spec_map
 
         content_type : String? = nil
         default_body : String? = nil
-        if content_map = spec_map[YAML::Any.new("content")]?.try(&.as_h?)
-          content_map.each do |raw_media, raw_media_spec|
-            if media = raw_media.as_s?
-              content_type = media
-              default_body = extract_default_body(media, raw_media_spec, root)
-              break
-            end
+        if content_map = spec_map["content"]?.try(&.as_h?)
+          content_map.each do |media, raw_media_spec|
+            content_type = media
+            default_body = extract_default_body(media, raw_media_spec, root)
+            break
           end
         end
 
         default_headers = {} of String => String
-        if headers_map = spec_map[YAML::Any.new("headers")]?.try(&.as_h?)
-          headers_map.each do |raw_name, raw_header|
-            header_name = raw_name.as_s?
-            next unless header_name
+        if headers_map = spec_map["headers"]?.try(&.as_h?)
+          headers_map.each do |header_name, raw_header|
             header_map = resolve_local_ref(raw_header, root)
             next unless header_map
 
@@ -648,13 +621,13 @@ module Routewig
 
     private def self.extract_default_body(
       media_type : String,
-      raw_media_spec : YAML::Any,
-      root : Hash(YAML::Any, YAML::Any),
+      raw_media_spec : JSON::Any,
+      root : Hash(String, JSON::Any),
     ) : String?
       media_map = resolve_local_ref(raw_media_spec, root)
       return nil unless media_map
 
-      raw_schema = media_map[YAML::Any.new("schema")]?
+      raw_schema = media_map["schema"]?
       return nil unless raw_schema
 
       schema_map = resolve_local_ref(raw_schema, root)
@@ -662,8 +635,8 @@ module Routewig
 
       is_json = json_media_type?(media_type)
 
-      if raw_val = schema_map[YAML::Any.new("const")]? || schema_map[YAML::Any.new("default")]?
-        return is_json ? yaml_any_to_json(raw_val) : yaml_scalar_to_s(raw_val)
+      if raw_val = schema_map["const"]? || schema_map["default"]?
+        return is_json ? raw_val.to_json : scalar_to_s(raw_val)
       end
 
       if is_json
@@ -681,88 +654,41 @@ module Routewig
     end
 
     private def self.extract_object_properties_default(
-      schema_map : Hash(YAML::Any, YAML::Any),
-      root : Hash(YAML::Any, YAML::Any),
+      schema_map : Hash(String, JSON::Any),
+      root : Hash(String, JSON::Any),
       depth : Int32 = 0,
     ) : String?
       return nil if depth > 8
-      props = schema_map[YAML::Any.new("properties")]?.try(&.as_h?)
+      props = schema_map["properties"]?.try(&.as_h?)
       return nil unless props
 
-      entries = [] of {String, YAML::Any}
-      props.each do |raw_key, raw_prop|
-        key = raw_key.as_s?
-        next unless key
+      entries = {} of String => JSON::Any
+      props.each do |key, raw_prop|
         prop_map = resolve_local_ref(raw_prop, root)
         next unless prop_map
 
-        if val = prop_map[YAML::Any.new("const")]? || prop_map[YAML::Any.new("default")]?
-          entries << {key, val}
+        if val = prop_map["const"]? || prop_map["default"]?
+          entries[key] = val
         end
       end
       return nil if entries.empty?
 
-      JSON.build do |json|
-        json.object do
-          entries.each do |key, val|
-            json.field key do
-              write_yaml_any_to_json(val, json)
-            end
-          end
-        end
-      end
+      entries.to_json
     end
 
-    private def self.yaml_any_to_json(node : YAML::Any) : String
-      JSON.build do |json|
-        write_yaml_any_to_json(node, json)
-      end
-    end
-
-    private def self.write_yaml_any_to_json(node : YAML::Any, json : JSON::Builder) : Nil
-      raw = node.raw
-      case raw
-      when Nil
-        json.null
-      when Bool
-        json.bool(raw)
-      when Int64
-        json.number(raw)
-      when Float64
-        json.number(raw)
-      when String
-        json.string(raw)
-      when Array(YAML::Any)
-        json.array do
-          raw.each { |item| write_yaml_any_to_json(item, json) }
-        end
-      when Hash(YAML::Any, YAML::Any)
-        json.object do
-          raw.each do |k, v|
-            key_str = k.as_s? || k.raw.to_s
-            json.field key_str do
-              write_yaml_any_to_json(v, json)
-            end
-          end
-        end
-      else
-        json.string(raw.to_s)
-      end
-    end
-
-    private def self.extract_header_default(header_map : Hash(YAML::Any, YAML::Any)) : String?
-      if schema_map = header_map[YAML::Any.new("schema")]?.try(&.as_h?)
-        if val = yaml_scalar_to_s(schema_map[YAML::Any.new("const")]?)
+    private def self.extract_header_default(header_map : Hash(String, JSON::Any)) : String?
+      if schema_map = header_map["schema"]?.try(&.as_h?)
+        if val = scalar_to_s(schema_map["const"]?)
           return val
         end
-        if val = yaml_scalar_to_s(schema_map[YAML::Any.new("default")]?)
+        if val = scalar_to_s(schema_map["default"]?)
           return val
         end
       end
-      yaml_scalar_to_s(header_map[YAML::Any.new("x-default")]?)
+      scalar_to_s(header_map["x-default"]?)
     end
 
-    private def self.yaml_scalar_to_s(node : YAML::Any?) : String?
+    private def self.scalar_to_s(node : JSON::Any?) : String?
       return nil unless node
       raw = node.raw
       case raw
@@ -776,51 +702,49 @@ module Routewig
     end
 
     private def self.resolve_local_ref(
-      node : YAML::Any,
-      root : Hash(YAML::Any, YAML::Any),
+      node : JSON::Any,
+      root : Hash(String, JSON::Any),
       depth : Int32 = 0,
-    ) : Hash(YAML::Any, YAML::Any)?
+    ) : Hash(String, JSON::Any)?
       return nil if depth > 8
       map = node.as_h?
       return nil unless map
 
-      ref = map[YAML::Any.new("$ref")]?.try(&.as_s?)
+      ref = map["$ref"]?.try(&.as_s?)
       return map unless ref
       return nil unless ref.starts_with?("#/")
 
       parts = ref[2..].split('/').map { |p| p.gsub("~1", "/").gsub("~0", "~") }
-      current : YAML::Any? = YAML::Any.new(root)
+      current : JSON::Any? = JSON::Any.new(root)
       parts.each do |part|
         cur_map = current.try(&.as_h?)
         return nil unless cur_map
-        current = cur_map[YAML::Any.new(part)]?
+        current = cur_map[part]?
       end
       return nil unless current
 
       resolve_local_ref(current, root, depth + 1)
     end
 
-    private def self.extract_security_schemes(root : Hash(YAML::Any, YAML::Any)) : Hash(String, SecurityScheme)
+    private def self.extract_security_schemes(root : Hash(String, JSON::Any)) : Hash(String, SecurityScheme)
       schemes = {} of String => SecurityScheme
-      components = root[YAML::Any.new("components")]?.try(&.as_h?)
+      components = root["components"]?.try(&.as_h?)
       return schemes unless components
 
-      raw_schemes = components[YAML::Any.new("securitySchemes")]?.try(&.as_h?)
+      raw_schemes = components["securitySchemes"]?.try(&.as_h?)
       return schemes unless raw_schemes
 
-      raw_schemes.each do |raw_name, raw_def|
-        name = raw_name.as_s?
-        next unless name
+      raw_schemes.each do |name, raw_def|
         def_map = resolve_local_ref(raw_def, root)
         next unless def_map
 
-        type = def_map[YAML::Any.new("type")]?.try(&.as_s?)
+        type = def_map["type"]?.try(&.as_s?)
         next unless type
 
-        scheme = def_map[YAML::Any.new("scheme")]?.try(&.as_s?).try(&.strip.downcase)
-        bearer_format = def_map[YAML::Any.new("bearerFormat")]?.try(&.as_s?)
-        in_location = def_map[YAML::Any.new("in")]?.try(&.as_s?).try(&.strip.downcase)
-        param_name = def_map[YAML::Any.new("name")]?.try(&.as_s?)
+        scheme = def_map["scheme"]?.try(&.as_s?).try(&.strip.downcase)
+        bearer_format = def_map["bearerFormat"]?.try(&.as_s?)
+        in_location = def_map["in"]?.try(&.as_s?).try(&.strip.downcase)
+        param_name = def_map["name"]?.try(&.as_s?)
 
         schemes[name] = SecurityScheme.new(
           name: name,
@@ -835,7 +759,7 @@ module Routewig
       schemes
     end
 
-    private def self.extract_security(node : YAML::Any?) : Array(Hash(String, Array(String)))
+    private def self.extract_security(node : JSON::Any?) : Array(Hash(String, Array(String)))
       reqs = [] of Hash(String, Array(String))
       return reqs unless node
       arr = node.as_a?
@@ -846,9 +770,7 @@ module Routewig
         next unless map
 
         group = {} of String => Array(String)
-        map.each do |raw_scheme, raw_scopes|
-          scheme_name = raw_scheme.as_s?
-          next unless scheme_name
+        map.each do |scheme_name, raw_scopes|
           scopes = [] of String
           if scope_arr = raw_scopes.as_a?
             scope_arr.each do |s|
