@@ -57,15 +57,17 @@ module Routewig
     end
 
     def self.generate_from_routes(routes : Array(RouteEntry)) : String
-      seen_structs = Set(String).new
+      seen_structs = {} of String => String
       String.build do |io|
         routes.each do |entry|
           struct_name = params_struct_name(entry.operation_id)
-          next if seen_structs.includes?(struct_name)
-          seen_structs << struct_name
-
-          fields = collect_fields(entry)
-          emit_struct(io, struct_name, fields)
+          code = String.build { |s| emit_struct(s, struct_name, collect_fields(entry)) }
+          if existing = seen_structs[struct_name]?
+            next if existing == code
+            raise OpenApiParseError.new("Conflicting parameter definitions for #{struct_name} (operation '#{entry.operation_id}' on #{entry.method} #{entry.path})")
+          end
+          seen_structs[struct_name] = code
+          io << code
         end
       end
     end
@@ -97,21 +99,27 @@ module Routewig
       if body_spec = entry.request_body
         has_raw_binary = false
         has_multipart = false
+        has_fields = false
+        # JSON and form-urlencoded may describe the same fields; identical types share one accessor.
+        body_field_types = {} of String => String
 
         body_spec.content_specs.each do |media_type, schema|
           base = media_type.split(';', 2)[0].strip.downcase
-          if base == "application/json" || base.ends_with?("+json")
+          if base == "application/json" || base.ends_with?("+json") || base == "application/x-www-form-urlencoded"
+            has_fields = true
             if schema && (props = schema.properties)
               req_fields = schema.required_fields
               props.each do |prop_name, prop_schema|
                 m_name = validate_method_name!(prop_name, route_label)
+                is_req = req_fields.includes?(prop_name)
+                c_type = crystal_type_for(prop_schema, is_req)
+                next if body_field_types[m_name]? == c_type
                 if seen_names.includes?(m_name)
                   raise OpenApiParseError.new("Duplicate parameter name '#{m_name}' on #{route_label}")
                 end
                 seen_names << m_name
+                body_field_types[m_name] = c_type
 
-                is_req = req_fields.includes?(prop_name)
-                c_type = crystal_type_for(prop_schema, is_req)
                 fields << FieldSpec.new(
                   method_name: m_name,
                   raw_name: prop_name,
@@ -183,7 +191,7 @@ module Routewig
 
         if has_raw_binary && !seen_names.includes?("file")
           seen_names << "file"
-          is_req = body_spec.required? && !has_multipart
+          is_req = body_spec.required? && !has_multipart && !has_fields
           c_type = is_req ? "::Routewig::UploadedFile" : "::Routewig::UploadedFile?"
           fields << FieldSpec.new(
             method_name: "file",
@@ -407,8 +415,8 @@ module Routewig
       when "array"
         item_t = schema.items ? crystal_type_for(schema.items.not_nil!, true) : "JSON::Any"
         "[] of #{item_t}"
-      when "object"  then "{} of String => JSON::Any"
-      else                "JSON::Any.new(nil)"
+      when "object" then "{} of String => JSON::Any"
+      else               "JSON::Any.new(nil)"
       end
     end
   end

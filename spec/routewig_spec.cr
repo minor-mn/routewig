@@ -17,7 +17,7 @@ class SingleClassApi
 
   def initialize
     load_openapi_yaml(<<-YAML)
-      openapi: 3.0.3
+      openapi: 3.1.0
       paths:
         /healthz:
           get:
@@ -643,7 +643,7 @@ class ParamValidationDemoApp
 
   def initialize
     load_openapi_yaml(<<-YAML)
-      openapi: 3.0.3
+      openapi: 3.1.0
       paths:
         /items/{id}:
           post:
@@ -739,7 +739,7 @@ class SecurityDemoApp
 
   def initialize
     load_openapi_yaml(<<-YAML)
-      openapi: 3.0.3
+      openapi: 3.1.0
       components:
         securitySchemes:
           bearerAuth:
@@ -854,7 +854,7 @@ class OpenApiResponseHeaderApp
     default_headers["X-Powered-By"] = "Routewig"
     default_headers["Cache-Control"] = "private"
     load_openapi_yaml(<<-YAML)
-      openapi: 3.0.3
+      openapi: 3.1.0
       components:
         responses:
           GlobalNotFound:

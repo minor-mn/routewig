@@ -9,10 +9,10 @@ private def dispatch_raw(
 ) : Tuple(Int32, HTTP::Headers, String)
   io = IO::Memory.new
   body_io : IO? = case body
-                  when String then IO::Memory.new(body)
-                  when Bytes  then IO::Memory.new(body)
-                  else             nil
-                  end
+  when String then IO::Memory.new(body)
+  when Bytes  then IO::Memory.new(body)
+  else             nil
+  end
   request = HTTP::Request.new(method, path, headers: headers || HTTP::Headers.new, body: body_io)
   response = HTTP::Server::Response.new(io)
   context = HTTP::Server::Context.new(request, response)
@@ -51,7 +51,7 @@ class StrictAndFileApi
 
   def initialize
     load_openapi_yaml(<<-YAML)
-      openapi: 3.0.3
+      openapi: 3.1.0
       paths:
         /users/{id}:
           get:
@@ -254,7 +254,7 @@ describe "Routewig strict mode & UploadedFile" do
   describe "startup strict schema validation" do
     it "raises OpenApiParseError when parameter schema lacks type" do
       yaml = <<-YAML
-        openapi: 3.0.3
+        openapi: 3.1.0
         paths:
           /items:
             get:
@@ -271,7 +271,7 @@ describe "Routewig strict mode & UploadedFile" do
 
     it "raises OpenApiParseError when path parameter is missing from parameters definition" do
       yaml = <<-YAML
-        openapi: 3.0.3
+        openapi: 3.1.0
         paths:
           /items/{id}:
             get:
@@ -284,7 +284,7 @@ describe "Routewig strict mode & UploadedFile" do
 
     it "raises OpenApiParseError when array schema lacks items" do
       yaml = <<-YAML
-        openapi: 3.0.3
+        openapi: 3.1.0
         paths:
           /items:
             get:
@@ -302,7 +302,7 @@ describe "Routewig strict mode & UploadedFile" do
 
     it "raises OpenApiParseError when JSON requestBody lacks schema or property type" do
       yaml_no_schema = <<-YAML
-        openapi: 3.0.3
+        openapi: 3.1.0
         paths:
           /items:
             post:
@@ -316,7 +316,7 @@ describe "Routewig strict mode & UploadedFile" do
       end
 
       yaml_no_prop_type = <<-YAML
-        openapi: 3.0.3
+        openapi: 3.1.0
         paths:
           /items:
             post:
@@ -355,7 +355,7 @@ describe "Routewig strict mode & UploadedFile" do
 
     it "allows object without properties as free-form JSON object and raw binary without schema" do
       yaml = <<-YAML
-        openapi: 3.0.3
+        openapi: 3.1.0
         paths:
           /free:
             post:

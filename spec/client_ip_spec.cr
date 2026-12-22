@@ -10,7 +10,7 @@ end
 
 private def build_client_ip_router : ClientIpTestRouter
   yaml = <<-YAML
-  openapi: 3.0.3
+  openapi: 3.1.0
   info:
     title: ClientIP
     version: 1.0.0
