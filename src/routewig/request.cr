@@ -105,7 +105,7 @@ module Routewig
         end
         false
       else
-        if v4 = TrustedProxy.parse_ipv4(ip)
+        if v4 = TrustedProxy.parse_ipv4(ip) || TrustedProxy.parse_mapped_ipv4(ip)
           return (v4 & @v4_mask) == @v4_network
         end
         false
@@ -124,6 +124,16 @@ module Routewig
       buf = StaticArray(UInt8, 16).new(0_u8)
       return nil unless LibC.inet_pton(LibC::AF_INET6, ip, buf.to_unsafe.as(Void*)) == 1
       buf
+    end
+
+    # Extracts the IPv4 part of an IPv4-mapped IPv6 address (`::ffff:a.b.c.d`),
+    # which is how dual-stack sockets report IPv4 peers.
+    def self.parse_mapped_ipv4(ip : String) : UInt32?
+      bytes = parse_ipv6(ip)
+      return nil unless bytes
+      10.times { |i| return nil unless bytes[i] == 0_u8 }
+      return nil unless bytes[10] == 0xFF_u8 && bytes[11] == 0xFF_u8
+      (bytes[12].to_u32 << 24) | (bytes[13].to_u32 << 16) | (bytes[14].to_u32 << 8) | bytes[15].to_u32
     end
 
     def self.mask_ipv6(bytes : StaticArray(UInt8, 16), prefix : Int32) : StaticArray(UInt8, 16)
@@ -407,11 +417,6 @@ module Routewig
       return remote if proxies.nil? || proxies.empty? || remote.nil?
       return remote unless trusted_proxy?(remote, proxies)
 
-      if raw_real_ip = headers["X-Real-IP"]?
-        candidate = raw_real_ip.strip
-        return candidate if TrustedProxy.valid_ip?(candidate)
-      end
-
       if xff_values = headers.get?("X-Forwarded-For")
         candidates = [] of String
         xff_values.each do |header_val|
@@ -423,12 +428,20 @@ module Routewig
 
         fallback_ip : String? = nil
         candidates.reverse_each do |ip|
-          next unless TrustedProxy.valid_ip?(ip)
+          # Entries left of an unparsable hop cannot be attributed to a trusted proxy.
+          break unless TrustedProxy.valid_ip?(ip)
           fallback_ip = ip
           return ip unless trusted_proxy?(ip, proxies)
         end
 
         return fallback_ip if fallback_ip
+      end
+
+      # Proxies that only append X-Forwarded-For pass a client-sent X-Real-IP through,
+      # so it is consulted only when X-Forwarded-For yields nothing.
+      if raw_real_ip = headers["X-Real-IP"]?
+        candidate = raw_real_ip.strip
+        return candidate if TrustedProxy.valid_ip?(candidate)
       end
 
       remote

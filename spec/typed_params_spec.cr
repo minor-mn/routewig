@@ -9,10 +9,10 @@ private def dispatch_typed(
 ) : Tuple(Int32, HTTP::Headers, String)
   io = IO::Memory.new
   body_io : IO? = case body
-                  when String then IO::Memory.new(body)
-                  when Bytes  then IO::Memory.new(body)
-                  else             nil
-                  end
+  when String then IO::Memory.new(body)
+  when Bytes  then IO::Memory.new(body)
+  else             nil
+  end
   request = HTTP::Request.new(method, path, headers: headers || HTTP::Headers.new, body: body_io)
   response = HTTP::Server::Response.new(io)
   context = HTTP::Server::Context.new(request, response)

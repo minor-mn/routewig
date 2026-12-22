@@ -35,6 +35,8 @@ module Routewig
     getter header_specs : Array(ParameterSpec)
     getter cookie_specs : Array(ParameterSpec)
     getter request_body : RequestBodySpec?
+    # Query parameter names used by `apiKey` (`in: query`) schemes of this route.
+    getter security_query_keys : Array(String)
 
     def initialize(
       @method : String,
@@ -49,6 +51,7 @@ module Routewig
       @security : Array(Hash(String, Array(String))) = [] of Hash(String, Array(String)),
       @parameters : Array(ParameterSpec) = [] of ParameterSpec,
       @request_body : RequestBodySpec? = nil,
+      @security_query_keys : Array(String) = [] of String,
     )
       @path_specs = {} of String => ParameterSpec
       @query_specs = {} of String => ParameterSpec
@@ -121,17 +124,20 @@ module Routewig
         raise OpenApiParseError.new("OpenAPI YAML root must be a mapping")
       end
 
+      validate_openapi_version!(root["openapi"]?)
+
       paths_node = root["paths"]?.try(&.as_h?)
       unless paths_node
         raise OpenApiParseError.new("OpenAPI YAML has no valid 'paths' mapping")
       end
 
       security_schemes = extract_security_schemes(root)
-      global_security = extract_security(root["security"]?)
+      global_security = extract_security(root["security"]?, "top level")
       default_responses = extract_responses(root["x-default-responses"]?, root)
 
       normalized_base = normalize_base_path(base_path)
       routes = [] of RouteEntry
+      declared_operations = {} of String => String
 
       paths_node.each do |path_str, path_item|
         path_map = path_item.as_h?
@@ -143,6 +149,14 @@ module Routewig
         HTTP_METHODS.each do |http_method|
           op_node = path_map[http_method]?.try(&.as_h?)
           next unless op_node
+
+          if declared_id = op_node["operationId"]?.try(&.as_s?)
+            op_label = "#{http_method.upcase} #{full_path}"
+            if previous = declared_operations[declared_id]?
+              raise OpenApiParseError.new("Duplicate operationId '#{declared_id}' on #{previous} and #{op_label} (use x-handler to share a handler)")
+            end
+            declared_operations[declared_id] = op_label
+          end
 
           op_id = op_node["x-handler"]?.try(&.as_s?) ||
                   op_node["operationId"]?.try(&.as_s?) ||
@@ -165,7 +179,7 @@ module Routewig
           has_max_body, max_body_val = extract_max_body_size(op_node, warnings)
           responses = extract_responses(op_node["responses"]?, root)
           op_security = if op_node.has_key?("security")
-                          extract_security(op_node["security"]?)
+                          extract_security(op_node["security"]?, "#{http_method.upcase} #{full_path}")
                         else
                           global_security
                         end
@@ -182,7 +196,8 @@ module Routewig
             responses: responses,
             security: op_security,
             parameters: merged_params,
-            request_body: request_body
+            request_body: request_body,
+            security_query_keys: security_query_keys(op_security, security_schemes)
           )
 
           validate_strict_route!(routes.last)
@@ -192,6 +207,14 @@ module Routewig
       ParseResult.new(routes, warnings, security_schemes, default_responses)
     rescue ex : Libyaml::Error
       raise OpenApiParseError.new("Invalid OpenAPI YAML: #{ex.message}")
+    end
+
+    private def self.validate_openapi_version!(node : JSON::Any?) : Nil
+      return unless node
+      version = node.raw.to_s
+      unless version.matches?(/\A3\.1(\.\d+)?\z/)
+        raise OpenApiParseError.new("Unsupported OpenAPI version '#{version}' (expected 3.1.x)")
+      end
     end
 
     def self.lookup_response_spec(responses : Hash(String, ResponseSpec), status : Int32) : ResponseSpec?
@@ -261,7 +284,9 @@ module Routewig
 
       arr.each do |param_any|
         param_map = resolve_local_ref(param_any, root)
-        next unless param_map
+        unless param_map
+          raise OpenApiParseError.new("Unresolvable parameter definition: #{param_any.to_json}")
+        end
 
         location = param_map["in"]?.try(&.as_s?).try(&.strip.downcase)
         next unless location && (location == "path" || location == "query" || location == "header" || location == "cookie")
@@ -313,7 +338,9 @@ module Routewig
     ) : RequestBodySpec?
       return nil unless body_node
       body_map = resolve_local_ref(body_node, root)
-      return nil unless body_map
+      unless body_map
+        raise OpenApiParseError.new("Unresolvable requestBody definition: #{body_node.to_json}")
+      end
 
       required = body_map["required"]?.try(&.as_bool?) == true
       content_map = body_map["content"]?.try(&.as_h?)
@@ -343,6 +370,42 @@ module Routewig
       )
     end
 
+    # Assertions enforced at request time (see `ParamValidator.validate_constraints`).
+    SUPPORTED_CONSTRAINTS = %w[
+      type enum const pattern minLength maxLength
+      minimum maximum exclusiveMinimum exclusiveMaximum multipleOf
+      items minItems maxItems uniqueItems
+      properties required additionalProperties
+    ]
+
+    # Assertions Routewig cannot enforce. Rejected at startup instead of being silently ignored.
+    UNSUPPORTED_CONSTRAINTS = %w[
+      allOf anyOf oneOf not if then else
+      dependentRequired dependentSchemas patternProperties propertyNames
+      minProperties maxProperties unevaluatedProperties
+      prefixItems contains minContains maxContains unevaluatedItems
+    ]
+
+    private def self.reject_unenforceable_keywords!(
+      schema_node : JSON::Any,
+      schema_map : Hash(String, JSON::Any),
+      label : String,
+    ) : Nil
+      UNSUPPORTED_CONSTRAINTS.each do |keyword|
+        if schema_map.has_key?(keyword)
+          raise OpenApiParseError.new("Strict mode: unsupported schema keyword '#{keyword}' for '#{label}'")
+        end
+      end
+
+      node_map = schema_node.as_h?
+      return unless node_map && node_map.has_key?("$ref")
+      (SUPPORTED_CONSTRAINTS + UNSUPPORTED_CONSTRAINTS + ["nullable"]).each do |keyword|
+        if node_map.has_key?(keyword)
+          raise OpenApiParseError.new("Strict mode: schema keyword '#{keyword}' next to '$ref' is not supported for '#{label}'")
+        end
+      end
+    end
+
     private def self.parse_param_schema(
       schema_node : JSON::Any?,
       root : Hash(String, JSON::Any),
@@ -362,6 +425,8 @@ module Routewig
         return ParamSchema.new(pattern: pat)
       end
 
+      reject_unenforceable_keywords!(schema_node, schema_map, label)
+
       types = [] of String
       has_deprecated_nullable = schema_map.has_key?("nullable")
 
@@ -380,13 +445,35 @@ module Routewig
       format_str = schema_map["format"]?.try(&.as_s?)
       pattern_str = x_pattern || schema_map["pattern"]?.try(&.as_s?)
       pattern = pattern_str.try { |p| compile_param_pattern(p, label, warnings) }
+      if pattern.nil? && schema_map.has_key?("pattern")
+        raise OpenApiParseError.new("Strict mode: 'pattern' must be a string for '#{label}'")
+      end
 
-      min_length = schema_map["minLength"]?.try(&.as_i?)
-      max_length = schema_map["maxLength"]?.try(&.as_i?)
-      minimum = json_number_to_f64(schema_map["minimum"]?)
-      maximum = json_number_to_f64(schema_map["maximum"]?)
+      min_length = count_constraint(schema_map, "minLength", label)
+      max_length = count_constraint(schema_map, "maxLength", label)
+      min_items = count_constraint(schema_map, "minItems", label)
+      max_items = count_constraint(schema_map, "maxItems", label)
+      minimum = number_constraint(schema_map, "minimum", label)
+      maximum = number_constraint(schema_map, "maximum", label)
+      exclusive_minimum = number_constraint(schema_map, "exclusiveMinimum", label)
+      exclusive_maximum = number_constraint(schema_map, "exclusiveMaximum", label)
+      multiple_of = number_constraint(schema_map, "multipleOf", label)
+      if multiple_of && multiple_of <= 0
+        raise OpenApiParseError.new("Strict mode: 'multipleOf' must be greater than 0 for '#{label}'")
+      end
+
+      unique_items = false
+      if raw_unique = schema_map["uniqueItems"]?
+        flag = raw_unique.as_bool?
+        raise OpenApiParseError.new("Strict mode: 'uniqueItems' must be a boolean for '#{label}'") if flag.nil?
+        unique_items = flag
+      end
 
       enum_values : Array(JSON::Any)? = schema_map["enum"]?.try(&.as_a?)
+      if enum_values.nil? && schema_map.has_key?("enum")
+        raise OpenApiParseError.new("Strict mode: 'enum' must be an array for '#{label}'")
+      end
+      const_value : JSON::Any? = schema_map["const"]?
       default_value : JSON::Any? = schema_map["const"]? || schema_map["default"]?
 
       required_fields = [] of String
@@ -409,9 +496,19 @@ module Routewig
       end
 
       additional_properties : Bool? = nil
+      additional_schema : ParamSchema? = nil
       if raw_add = schema_map["additionalProperties"]?
         b = raw_add.as_bool?
-        additional_properties = b unless b.nil?
+        if !b.nil?
+          additional_properties = b
+        elsif add_map = raw_add.as_h?
+          additional_properties = true
+          unless add_map.empty?
+            additional_schema = parse_param_schema(raw_add, root, warnings, "#{label}.*", nil, depth + 1)
+          end
+        else
+          raise OpenApiParseError.new("Strict mode: 'additionalProperties' must be a boolean or a schema for '#{label}'")
+        end
       end
 
       items : ParamSchema? = nil
@@ -433,7 +530,15 @@ module Routewig
         required_fields: required_fields,
         properties: properties,
         additional_properties: additional_properties,
-        items: items
+        items: items,
+        const_value: const_value,
+        exclusive_minimum: exclusive_minimum,
+        exclusive_maximum: exclusive_maximum,
+        multiple_of: multiple_of,
+        min_items: min_items,
+        max_items: max_items,
+        unique_items: unique_items,
+        additional_schema: additional_schema
       )
     end
 
@@ -501,6 +606,9 @@ module Routewig
             validate_strict_schema!(prop_schema, "#{label}.#{prop_name}")
           end
         end
+        if additional = schema.additional_schema
+          validate_strict_schema!(additional, "#{label}.*")
+        end
       end
     end
 
@@ -508,9 +616,23 @@ module Routewig
       if regex = safe_compile_regex(pattern_str)
         regex
       else
-        warnings << "Invalid regex pattern for parameter '#{label}': #{pattern_str}"
-        nil
+        raise OpenApiParseError.new("Invalid regex pattern for '#{label}': #{pattern_str}")
       end
+    end
+
+    private def self.count_constraint(schema_map : Hash(String, JSON::Any), key : String, label : String) : Int32?
+      return nil unless schema_map.has_key?(key)
+      num = schema_map[key].as_i64?
+      if num.nil? || num < 0
+        raise OpenApiParseError.new("Strict mode: '#{key}' must be a non-negative integer for '#{label}'")
+      end
+      num > Int32::MAX ? Int32::MAX : num.to_i32
+    end
+
+    private def self.number_constraint(schema_map : Hash(String, JSON::Any), key : String, label : String) : Float64?
+      return nil unless schema_map.has_key?(key)
+      json_number_to_f64(schema_map[key]) ||
+        raise OpenApiParseError.new("Strict mode: '#{key}' must be a number for '#{label}'")
     end
 
     private def self.json_number_to_f64(node : JSON::Any?) : Float64?
@@ -759,27 +881,41 @@ module Routewig
       schemes
     end
 
-    private def self.extract_security(node : JSON::Any?) : Array(Hash(String, Array(String)))
+    private def self.security_query_keys(
+      security : Array(Hash(String, Array(String))),
+      schemes : Hash(String, SecurityScheme),
+    ) : Array(String)
+      keys = [] of String
+      security.each do |group|
+        group.each_key do |scheme_name|
+          scheme = schemes[scheme_name]?
+          next unless scheme && scheme.type == "apiKey" && scheme.in_location == "query"
+          if key = scheme.param_name
+            keys << key unless keys.includes?(key)
+          end
+        end
+      end
+      keys
+    end
+
+    # Malformed `security` must never degrade to "no authentication", so every shape error raises.
+    private def self.extract_security(node : JSON::Any?, label : String) : Array(Hash(String, Array(String)))
       reqs = [] of Hash(String, Array(String))
       return reqs unless node
       arr = node.as_a?
-      return reqs unless arr
+      raise OpenApiParseError.new("'security' must be an array (#{label})") unless arr
 
       arr.each do |item|
         map = item.as_h?
-        next unless map
+        raise OpenApiParseError.new("'security' entries must be mappings like '{ schemeName: [] }' (#{label})") unless map
 
         group = {} of String => Array(String)
         map.each do |scheme_name, raw_scopes|
-          scopes = [] of String
-          if scope_arr = raw_scopes.as_a?
-            scope_arr.each do |s|
-              if str = s.as_s?
-                scopes << str
-              end
-            end
+          scope_arr = raw_scopes.as_a?
+          raise OpenApiParseError.new("Scopes of security scheme '#{scheme_name}' must be an array (#{label})") unless scope_arr
+          group[scheme_name] = scope_arr.map do |s|
+            s.as_s? || raise OpenApiParseError.new("Scopes of security scheme '#{scheme_name}' must be strings (#{label})")
           end
-          group[scheme_name] = scopes
         end
         reqs << group
       end

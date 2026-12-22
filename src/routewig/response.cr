@@ -171,7 +171,16 @@ module Routewig
         http_response.content_type = "application/json; charset=utf-8"
       end
 
-      http_response.print(@body) unless head_request || @body.empty?
+      return if @body.empty?
+
+      if head_request
+        # Same Content-Length as the equivalent GET, without sending the body.
+        unless http_response.headers.has_key?("Content-Length") || http_response.headers.has_key?("Transfer-Encoding")
+          http_response.content_length = @body.bytesize
+        end
+      else
+        http_response.print(@body)
+      end
     end
   end
 end

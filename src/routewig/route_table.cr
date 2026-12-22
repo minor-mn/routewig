@@ -145,6 +145,13 @@ module Routewig
       nil
     end
 
+    # Methods registered for *path*, for the `Allow` header of a 405 response.
+    def allowed_methods(path : String) : Array(String)
+      allowed = (@static_routes.keys | @dynamic_trees.keys).select { |m| match(m, path) }
+      allowed << "HEAD" if allowed.includes?("GET") && !allowed.includes?("HEAD")
+      allowed.sort
+    end
+
     private def normalize_method(method : String) : String
       case method
       when "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"

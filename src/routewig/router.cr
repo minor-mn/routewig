@@ -1,6 +1,9 @@
 require "http/server"
+require "log"
 
 module Routewig
+  Log = ::Log.for("routewig")
+
   struct MountedController
     getter controller : Controller
     getter tag : String?
@@ -24,6 +27,7 @@ module Routewig
     @routewig_default_headers : Hash(String, String)?
     @routewig_unresolved : Array(String)?
     @routewig_warnings : Array(String)?
+    @routewig_parse_warnings : Array(String)?
     @routewig_fallthrough : Bool?
     @routewig_max_body_size : Int64?
     @routewig_max_body_size_set : Bool?
@@ -143,7 +147,7 @@ module Routewig
     def load_openapi_file(path : String, base_path : String = "") : self
       result = OpenApiParser.parse_file_with_warnings(path, base_path)
       @routewig_entries = result.routes
-      @routewig_warnings = result.warnings.dup
+      @routewig_parse_warnings = result.warnings
       @routewig_security_schemes = result.security_schemes
       @routewig_default_responses = result.default_responses
       __routewig_rebuild_table__
@@ -153,7 +157,7 @@ module Routewig
     def load_openapi_yaml(yaml : String, base_path : String = "") : self
       result = OpenApiParser.parse_yaml_with_warnings(yaml, base_path)
       @routewig_entries = result.routes
-      @routewig_warnings = result.warnings.dup
+      @routewig_parse_warnings = result.warnings
       @routewig_security_schemes = result.security_schemes
       @routewig_default_responses = result.default_responses
       __routewig_rebuild_table__
@@ -197,12 +201,17 @@ module Routewig
       when PayloadTooLargeError
         payload_too_large_response(req)
       else
+        ::Routewig::Log.error(exception: ex) { "Unhandled exception on #{req.method} #{req.path}" }
         default_error_response(req, 500, %({"error":"internal_server_error"}))
       end
     end
 
     def not_found_response(req : Request) : Response
       default_error_response(req, 404, %({"error":"not_found"}))
+    end
+
+    def method_not_allowed_response(req : Request, allowed : Array(String)) : Response
+      default_error_response(req, 405, %({"error":"method_not_allowed"}), {"Allow" => allowed.join(", ")})
     end
 
     def call(context : HTTP::Server::Context) : Nil
@@ -230,7 +239,8 @@ module Routewig
           if (limit = max_body_size) && cl_exceeded?(context.request.headers, limit)
             payload_too_large_response(base_req)
           else
-            not_found_response(base_req)
+            allowed = route_table.allowed_methods(req_path)
+            allowed.empty? ? not_found_response(base_req) : method_not_allowed_response(base_req, allowed)
           end
         rescue ex : Exception
           on_error(base_req, ex)
@@ -423,7 +433,7 @@ module Routewig
     def __routewig_rebuild_table__ : Nil
       new_table = RouteTable.new
       unresolved = [] of String
-      warnings = openapi_warnings
+      warnings = (@routewig_parse_warnings || [] of String).dup
 
       __routewig_entries__.each do |entry|
         if (target = resolve_controller_for(entry)) && (handler = target.__routewig_handler_for__(entry.operation_id))
@@ -436,6 +446,7 @@ module Routewig
       end
 
       @routewig_unresolved = unresolved
+      @routewig_warnings = warnings
       @routewig_table = new_table
     end
 

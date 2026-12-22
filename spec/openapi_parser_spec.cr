@@ -3,7 +3,7 @@ require "./spec_helper"
 describe Routewig::OpenApiParser do
   it "parses standard OpenAPI 3.x YAML" do
     yaml = <<-YAML
-      openapi: 3.0.3
+      openapi: 3.1.0
       info:
         title: Sample API
         version: 1.0.0
@@ -170,7 +170,7 @@ describe Routewig::OpenApiParser do
 
   it "parses components.securitySchemes and top-level/operation security inheritance" do
     yaml = <<-YAML
-      openapi: 3.0.3
+      openapi: 3.1.0
       components:
         securitySchemes:
           bearerAuth:
@@ -219,7 +219,7 @@ describe Routewig::OpenApiParser do
 
   it "extracts default response bodies for JSON and plain text while ignoring example-only schemas" do
     yaml = <<-YAML
-      openapi: 3.0.3
+      openapi: 3.1.0
       components:
         responses:
           NotFoundJson:
@@ -288,7 +288,7 @@ describe Routewig::OpenApiParser do
 
   it "prioritizes x-handler over operationId so alias routes can keep unique operationIds" do
     yaml = <<-YAML
-      openapi: 3.0.3
+      openapi: 3.1.0
       paths:
         /healthz:
           get:

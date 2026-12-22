@@ -39,6 +39,14 @@ module Routewig
     getter properties : Hash(String, ParamSchema)?
     getter additional_properties : Bool?
     getter items : ParamSchema?
+    getter const_value : JSON::Any?
+    getter exclusive_minimum : Float64?
+    getter exclusive_maximum : Float64?
+    getter multiple_of : Float64?
+    getter min_items : Int32?
+    getter max_items : Int32?
+    getter? unique_items : Bool
+    getter additional_schema : ParamSchema?
 
     def initialize(
       type : String? = nil,
@@ -56,6 +64,14 @@ module Routewig
       @properties : Hash(String, ParamSchema)? = nil,
       @additional_properties : Bool? = nil,
       @items : ParamSchema? = nil,
+      @const_value : JSON::Any? = nil,
+      @exclusive_minimum : Float64? = nil,
+      @exclusive_maximum : Float64? = nil,
+      @multiple_of : Float64? = nil,
+      @min_items : Int32? = nil,
+      @max_items : Int32? = nil,
+      @unique_items : Bool = false,
+      @additional_schema : ParamSchema? = nil,
     )
       if types
         @types = types
@@ -172,7 +188,12 @@ module Routewig
       unless entry.cookie_specs.empty?
         cookies = req.context.request.cookies
         entry.cookie_specs.each do |spec|
-          if raw = cookies[spec.name]?.try(&.value)
+          raw = if spec.schema.types.reject("null") == ["array"]
+                  raw_cookie_list(req.headers, spec.name)
+                else
+                  cookies[spec.name]?.try(&.value)
+                end
+          if raw
             (input ||= {} of String => JSON::Any)[spec.name] = coerce_param_value(raw, spec)
           elsif default_val = spec.schema.default_value
             (input ||= {} of String => JSON::Any)[spec.name] = default_val
@@ -215,7 +236,7 @@ module Routewig
         end
 
         query_params.each do |k, _v|
-          unless query_specs.has_key?(k)
+          unless query_specs.has_key?(k) || entry.security_query_keys.includes?(k)
             raise BadRequestError.new("Unknown query parameter: #{k}")
           end
         end
@@ -248,6 +269,19 @@ module Routewig
       req.__routewig_set_input__(input) if input
     end
 
+    # `HTTP::Cookies` truncates values at ',' and keeps one cookie per name, so array
+    # cookies are read from the raw header (`ids=1,2` and `ids=1; ids=2` are equivalent).
+    private def self.raw_cookie_list(headers : HTTP::Headers, name : String) : String?
+      values = [] of String
+      headers.get?("Cookie").try &.each do |header|
+        header.split(';') do |pair|
+          key, separator, value = pair.partition('=')
+          values << value.strip.strip('"') if !separator.empty? && key.strip == name
+        end
+      end
+      values.empty? ? nil : values.join(',')
+    end
+
     private def self.parse_and_validate_body(
       body_spec : RequestBodySpec,
       req : Request,
@@ -274,6 +308,8 @@ module Routewig
         parse_json_body(body_spec, schema, req)
       elsif base_matched == "multipart/form-data"
         parse_multipart_body(body_spec, schema, req)
+      elsif base_matched == "application/x-www-form-urlencoded"
+        parse_form_body(body_spec, schema, req)
       else
         parse_binary_body(body_spec, base_matched, req_media, req)
         nil
@@ -332,6 +368,49 @@ module Routewig
       end
     end
 
+    private def self.parse_form_body(
+      body_spec : RequestBodySpec,
+      schema : ParamSchema?,
+      req : Request,
+    ) : JSON::Any?
+      raw = req.body
+      if raw.empty?
+        if body_spec.required?
+          raise BadRequestError.new("Missing required request body")
+        end
+        return nil
+      end
+
+      form = HTTP::Params.parse(raw)
+      props = schema.try(&.properties)
+      fields = {} of String => JSON::Any
+
+      form.each do |name, value|
+        unless name.valid_encoding? && value.valid_encoding?
+          raise BadRequestError.new("Invalid UTF-8 sequence in form body")
+        end
+        next if fields.has_key?(name)
+
+        prop_schema = props.try(&.[name]?)
+        fields[name] = if prop_schema.nil?
+                         JSON::Any.new(value)
+                       elsif prop_schema.types.reject("null") == ["array"]
+                         item_schema = prop_schema.items || ParamSchema.new(type: "string")
+                         JSON::Any.new(form.fetch_all(name).map do |v|
+                           raise BadRequestError.new("Invalid UTF-8 sequence in form body") unless v.valid_encoding?
+                           coerce_string_or_json_value(v, item_schema, "body.#{name}[]", false)
+                         end)
+                       else
+                         is_req = schema.try(&.required_fields.includes?(name)) == true
+                         coerce_string_or_json_value(value, prop_schema, "body.#{name}", is_req)
+                       end
+      end
+
+      obj = JSON::Any.new(fields)
+      # Unknown/required fields, defaults and constraints follow the same rules as JSON objects.
+      schema ? validate_json_value(obj, schema, "body") : obj
+    end
+
     private def self.parse_multipart_body(
       body_spec : RequestBodySpec,
       schema : ParamSchema?,
@@ -382,6 +461,7 @@ module Routewig
             (files[part_name] ||= [] of UploadedFile) << uploaded
           else
             raw_val = part.body.gets_to_end
+            raise BadRequestError.new("Invalid UTF-8 sequence in multipart field") unless raw_val.valid_encoding?
             if props
               if prop_schema.nil?
                 raise BadRequestError.new("Unknown multipart field: #{part_name}") unless allow_extra
@@ -401,7 +481,7 @@ module Routewig
         end
       rescue ex : BadRequestError | PayloadTooLargeError
         raise ex
-      rescue HTTP::FormData::Error
+      rescue HTTP::FormData::Error | MIME::Multipart::Error | IO::EOFError
         raise BadRequestError.new("Invalid multipart/form-data request body")
       end
 
@@ -418,6 +498,12 @@ module Routewig
           validate_constraints(val, prop_schema, "body.#{k}")
         end
         fields[k] = val
+      end
+
+      files.each do |k, list|
+        if (prop_schema = props.try(&.[k]?)) && prop_schema.types.includes?("array")
+          validate_item_count(list.size, prop_schema, "body.#{k}")
+        end
       end
 
       req_fields = schema.try(&.required_fields) || [] of String
@@ -482,7 +568,7 @@ module Routewig
     end
 
     private def self.extract_disposition_filename(header : String?) : String?
-      return nil unless header
+      return nil unless header && header.valid_encoding?
       if m = header.match(/filename="([^"]*)"/i)
         m[1]
       elsif m = header.match(/filename=([^;\s]+)/i)
@@ -510,6 +596,8 @@ module Routewig
     end
 
     private def self.coerce_param_value(raw : String, spec : ParameterSpec) : JSON::Any
+      raise BadRequestError.new("Invalid UTF-8 sequence in #{spec.label}") unless raw.valid_encoding?
+
       if (ct = spec.content_type) && json_media_type?(ct)
         if raw.empty?
           return JSON::Any.new(nil) if spec.schema.nullable?
@@ -525,6 +613,18 @@ module Routewig
         return validate_json_value(parsed, spec.schema, spec.label)
       end
 
+      # Path / header / cookie arrays are comma-separated (query arrays repeat the key instead).
+      if spec.location != "query" && !raw.empty? && spec.schema.types.reject("null") == ["array"]
+        item_schema = spec.schema.items || ParamSchema.new(type: "string")
+        items = raw.split(',').map do |item|
+          item = item.strip if spec.location == "header"
+          coerce_string_or_json_value(item, item_schema, "#{spec.label}[]", true)
+        end
+        list = JSON::Any.new(items)
+        validate_constraints(list, spec.schema, spec.label)
+        return list
+      end
+
       coerce_string_or_json_value(raw, spec.schema, spec.label, spec.required?)
     end
 
@@ -534,9 +634,13 @@ module Routewig
       label : String,
       required : Bool = false,
     ) : JSON::Any
+      raise BadRequestError.new("Invalid UTF-8 sequence in #{label}") unless raw.valid_encoding?
+
       if raw.empty?
         if schema.nullable?
-          return JSON::Any.new(nil)
+          null = JSON::Any.new(nil)
+          validate_const(null, schema, label)
+          return null
         elsif required
           raise BadRequestError.new("Empty value not allowed for required #{label}")
         end
@@ -607,6 +711,10 @@ module Routewig
           raise BadRequestError.new("Invalid JSON object for #{label}")
         end
         validate_json_value(parsed, schema, label)
+      when "array"
+        # Only an empty value of an optional array parameter gets here.
+        raise BadRequestError.new("Expected array for #{label}") unless raw.empty?
+        JSON::Any.new([] of JSON::Any)
       else
         JSON::Any.new(raw)
       end
@@ -660,7 +768,10 @@ module Routewig
       label : String,
     ) : JSON::Any
       if value.raw.nil?
-        return value if schema.nullable?
+        if schema.nullable?
+          validate_const(value, schema, label)
+          return value
+        end
         raise BadRequestError.new("Null value not allowed for #{label}")
       end
 
@@ -747,7 +858,7 @@ module Routewig
           unless allow_extra
             raise BadRequestError.new("Unknown field: #{label}.#{k}")
           end
-          filtered[k] = v
+          filtered[k] = validate_additional_value(v, schema, "#{label}.#{k}")
         end
       else
         schema.required_fields.each do |req_field|
@@ -755,10 +866,43 @@ module Routewig
             raise BadRequestError.new("Missing required field: #{label}.#{req_field}")
           end
         end
-        obj.each { |k, v| filtered[k] = v }
+        obj.each { |k, v| filtered[k] = validate_additional_value(v, schema, "#{label}.#{k}") }
       end
 
       JSON::Any.new(filtered)
+    end
+
+    private def self.validate_additional_value(value : JSON::Any, schema : ParamSchema, label : String) : JSON::Any
+      if additional = schema.additional_schema
+        validate_json_value(value, additional, label)
+      else
+        value
+      end
+    end
+
+    private def self.validate_const(value : JSON::Any, schema : ParamSchema, label : String) : Nil
+      if (expected = schema.const_value) && value != expected
+        raise BadRequestError.new("#{label} does not match the required constant")
+      end
+    end
+
+    private def self.validate_item_count(size : Int32, schema : ParamSchema, label : String) : Nil
+      if (min = schema.min_items) && size < min
+        raise BadRequestError.new("#{label} has fewer than #{min} items")
+      end
+      if (max = schema.max_items) && size > max
+        raise BadRequestError.new("#{label} has more than #{max} items")
+      end
+    end
+
+    private def self.multiple_of?(raw : Int64 | Float64, divisor : Float64) : Bool
+      if raw.is_a?(Int64) && divisor == divisor.floor && divisor < Int64::MAX.to_f64
+        return raw.remainder(divisor.to_i64) == 0
+      end
+      quotient = raw.to_f64 / divisor
+      return false unless quotient.finite?
+      # Tolerates binary floating point noise (e.g. 0.3 / 0.1).
+      (quotient - quotient.round).abs <= Float64::EPSILON * 4 * Math.max(1.0, quotient.abs)
     end
 
     private def self.validate_constraints(value : JSON::Any, schema : ParamSchema, label : String) : Nil
@@ -784,7 +928,25 @@ module Routewig
         if (max = schema.maximum) && num > max
           raise BadRequestError.new("#{label} exceeds maximum #{max}")
         end
+        if (min = schema.exclusive_minimum) && num <= min
+          raise BadRequestError.new("#{label} must be greater than #{min}")
+        end
+        if (max = schema.exclusive_maximum) && num >= max
+          raise BadRequestError.new("#{label} must be less than #{max}")
+        end
+        if (divisor = schema.multiple_of) && !multiple_of?(raw, divisor)
+          raise BadRequestError.new("#{label} is not a multiple of #{divisor}")
+        end
       end
+
+      if raw.is_a?(Array(JSON::Any))
+        validate_item_count(raw.size, schema, label)
+        if schema.unique_items? && raw.uniq.size != raw.size
+          raise BadRequestError.new("#{label} has duplicate items")
+        end
+      end
+
+      validate_const(value, schema, label)
 
       if allowed = schema.enum_values
         unless allowed.includes?(value)

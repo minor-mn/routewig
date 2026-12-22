@@ -101,9 +101,15 @@ paths:
 
 Routewig follows **OpenAPI 3.1 (JSON Schema 2020-12)** strictly:
 
+- The `openapi` field, when present, must be `3.1.x`; other versions raise `OpenApiParseError`.
+- Duplicate `operationId`s and unresolvable parameter / `requestBody` `$ref`s raise `OpenApiParseError`. Use `x-handler` to route several operations to one handler; with `define_params`, they must share the same parameter definitions.
+- Array parameters: repeat the key in `query` (`?ids=1&ids=2`); use comma-separated values in `path`, `header`, and `cookie` (`1,2`).
 - OpenAPI 3.0 `nullable: true` is **not supported** and raises `OpenApiParseError`. Use `type: ["string", "null"]` instead.
 - All path placeholders (`{id}`), parameters, array `items`, and JSON / multipart `requestBody` schemas must declare explicit `type` definitions; omissions fail fast with `OpenApiParseError`.
 - Unknown query parameters, unknown JSON/multipart fields (unless `additionalProperties: true` is set on the object schema), mismatched `Content-Type`, and unexpected request bodies are rejected with `400`.
+- Enforced constraints: `enum`, `const`, `pattern`, `minLength` / `maxLength`, `minimum` / `maximum`, `exclusiveMinimum` / `exclusiveMaximum`, `multipleOf`, `minItems` / `maxItems`, `uniqueItems`, and `additionalProperties` (boolean or schema). Violations are rejected with `400`.
+- Request schema keywords that cannot be enforced (`allOf`, `anyOf`, `oneOf`, `not`, `if` / `then` / `else`, `patternProperties`, `minProperties`, `prefixItems`, `contains`, etc.), constraints placed next to a schema `$ref`, malformed constraint values, and invalid `pattern` regexes raise `OpenApiParseError`.
+- `application/x-www-form-urlencoded` bodies are parsed and validated against their schema like JSON objects (repeat a key to send an `array`).
 - `type: object` **without** `properties` is explicitly allowed as a free-form JSON object (`Hash(String, JSON::Any)`).
 - Query/header/cookie parameters also support `content: { application/json: { schema: ... } }`.
 
@@ -275,6 +281,7 @@ end
 
 - Supports `type: http` (`bearer`, `basic`), `type: apiKey` (`in: header / query / cookie`), `oauth2`, `openIdConnect`.
 - Supports top-level `security` inheritance, `security: []` (public routes), `security: [{}, { bearerAuth: [] }]` (optional auth), AND/OR groups, and scopes.
+- Malformed `security` definitions (e.g. a mapping instead of an array) raise `OpenApiParseError` rather than leaving the route public.
 - Unregistered schemes referenced by routes fail closed with `401` and are reported via `unresolved_security_schemes`.
 
 ## Hooks, Safety & Diagnostics
@@ -283,10 +290,12 @@ Override or configure any of these in your `Router` class:
 
 - `before_dispatch(req : Routewig::Request)` — Run authentication/validation; return a response tuple to short-circuit, or `nil` to continue.
 - `after_dispatch(req : Routewig::Request, res : Routewig::Response) : Routewig::Response` — Add CORS headers, logging, etc.
-- `on_error(req : Routewig::Request, ex : Exception) : Routewig::Response` — Customize error responses (defaults to `400` for `BadRequestError`, `401` for `UnauthorizedError`, `413` for `PayloadTooLargeError`, `500` otherwise).
+- `on_error(req : Routewig::Request, ex : Exception) : Routewig::Response` — Customize error responses (defaults to `400` for `BadRequestError`, `401` for `UnauthorizedError`, `413` for `PayloadTooLargeError`, `500` otherwise). The default `500` path logs the exception to the `routewig` log source.
 - `not_found_response(req : Routewig::Request) : Routewig::Response` — Customize the default `404` JSON response.
+- `method_not_allowed_response(req : Routewig::Request, allowed : Array(String)) : Routewig::Response` — Customize the default `405` JSON response (path exists, method does not; sets `Allow`).
 - `payload_too_large_response(req : Routewig::Request) : Routewig::Response` — Customize the default `413` JSON response.
 - `max_body_size = 1_048_576_i64` — Limit request body size globally (defaults to 1 MiB; set `nil` for unlimited). Both `Content-Length` pre-check and `LimitedIO` stream counting are enforced across JSON, multipart, and raw binary uploads. Can be overridden per route in OpenAPI via `x-max-body-size` (e.g. `10485760`, `"10MB"`, or `unlimited`).
+- `trusted_proxies = ["10.0.0.0/8"]` — Proxies whose headers `req.client_ip` trusts (defaults to loopback and private networks; `[]` disables). `X-Forwarded-For` is read from the right, skipping trusted hops; `X-Real-IP` is used only when `X-Forwarded-For` yields nothing. Your proxy must append to or overwrite `X-Forwarded-For`, or strip it when it only sets `X-Real-IP`.
 - `fallthrough = true` — Forward unmatched requests to `call_next` instead of returning `404`.
 - `unresolved_operations` / `openapi_warnings` — Inspect unmapped `operationId`s or parser warnings at startup.
 
